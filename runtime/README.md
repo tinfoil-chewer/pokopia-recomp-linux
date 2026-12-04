@@ -73,10 +73,33 @@ Address space (`include/nxrt/memory.h`):
 | Main module image (`kMainBase`) | 0x7100000000 | per module, at its lifted address |
 | HLE thunks (`kHleBase`) | 0x7400000000 | 0x1000000 (16 MiB) |
 | SDK modules (`kSdkBase`) | 0x7500000000 | per module |
-| Heap view (`kHeapBase`) | 0x7800000000 | 0x200000000 (8 GiB maximum) |
-| Alias views (`kAliasBase`) | 0x7A00000000 | 0x200000000 (8 GiB) |
-| Guest thread stacks (`kStackBase`) | 0x7C00000000 | 0x100000000 (4 GiB) |
-| Kernel region (`kKernelBase`) | 0x7E00000000 | 0x100000000 (4 GiB) |
+| Heap view (`layout().heap_base`) | 0x7800000000 default | 0x300000000 (12 GiB maximum) |
+| Alias views (`layout().alias_base`) | 0x6000000000 default | 0x200000000 (8 GiB) |
+| Remote VA (`layout().remote_base`) | 0x7200000000 default | 0x100000000 (4 GiB) |
+| Guest thread stacks (`layout().stack_base`) | 0x7C00000000 default | 0x100000000 (4 GiB) |
+| Kernel region (`layout().kernel_base`) | 0x7E00000000 default | 0x100000000 (4 GiB) |
+
+Windows retains all default locations. The experimental POSIX backend selects complete OS-managed
+regions non-destructively when the defaults are occupied, below the fixed image/HLE band and within 39-bit guest VA.
+`mem::layout()` is published only on successful initialization and stays stable until shutdown; callers must not
+use the default base constants as active addresses. Image and HLE addresses remain fixed; heap/alias/remote addresses
+are OS-provided conventions, not fields in the lifted-module ABI. Owned heap/alias capacity spans are released only
+for an exact non-replacing view mapping, with checked restoration on failure/unmap; a foreign winner poisons the
+backend until shutdown rather than being overwritten. The Android phone's old fixed heap collision is historical;
+the expanded layout is not phone-validated (see `android/app/README.md`).
+
+The experimental `android/core` also compiles production SVC dispatch, SetHeapSize, QueryMemory and GetInfo.
+Only those three handlers are registered on POSIX; other groups remain Windows-only and unknown calls return
+`kNotImplemented` with diagnostics. GetInfo title-profile and CPU-accounting dependencies are explicitly unsupported
+there. The generated synthetic guest requests its heap and queries selected regions through this real ABI path;
+this is not a full Horizon service or game-boot port.
+
+The same core includes the production LZ4 NSO decoder and POSIX `main_thread_adopt`: it registers the actual calling
+host thread, guest stack/TLS, handle and diagnostics without creating a replacement pthread. Release on that same
+caller clears current context and signals logical completion, but leaves its native thread alive. Borrowed-thread join
+never joins/detaches the app-owned native thread. Native TLS teardown logs/releases an abandoned adoption.
+The asset-free APK invokes JNI on a Java background thread so Android's UI remains independent. It enters a handcrafted
+NSO at offset zero with x0=0/x1=the real handle; this is not a commercial rtld/SDK relocation or full startup proof.
 
 ## Configuration
 

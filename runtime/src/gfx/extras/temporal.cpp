@@ -376,7 +376,15 @@ VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView 
         }
         return VK_NULL_HANDLE;
     }
-    TemporalBackend* be = mode == UpscaleMode::Fsr3 ? temporal_ffx(gfx_device) : temporal_dlss(gfx_device, mode == UpscaleMode::Dlaa);
+    TemporalBackend* be = nullptr;
+#ifdef _WIN32
+    be = mode == UpscaleMode::Fsr3 ? temporal_ffx(gfx_device) : temporal_dlss(gfx_device, mode == UpscaleMode::Dlaa);
+#else
+    if (!s.logged_backend_fail) {
+        s.logged_backend_fail = true;
+        NXLOG_E(kTag, "Windows FidelityFX/Streamline temporal backends are unavailable on this platform");
+    }
+#endif
     if (!be) return VK_NULL_HANDLE;
     if (!ensure(s, s.color, render, VK_FORMAT_R16G16B16A16_SFLOAT, "temporal colour") || !ensure(s, s.depth, render, VK_FORMAT_R32_SFLOAT, "temporal depth") ||
         !ensure(s, s.motion, render, VK_FORMAT_R16G16_SFLOAT, "temporal motion") || !ensure(s, s.output, out, VK_FORMAT_R16G16B16A16_SFLOAT, "temporal output"))

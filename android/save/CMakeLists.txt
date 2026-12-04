@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+cmake_minimum_required(VERSION 3.25)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(pokopia_synthetic_save LANGUAGES CXX)
+endif()
+if(NOT TARGET nxrt_android_core)
+  add_subdirectory(../core "${CMAKE_CURRENT_BINARY_DIR}/core" EXCLUDE_FROM_ALL)
+endif()
+find_package(Threads REQUIRED)
+set(save_runtime "${CMAKE_CURRENT_LIST_DIR}/../../runtime")
+add_library(pokopia_synthetic_save_proof STATIC proof.cpp)
+target_include_directories(pokopia_synthetic_save_proof PUBLIC
+  "${CMAKE_CURRENT_LIST_DIR}" "${save_runtime}/include" "${save_runtime}/src/services")
+target_compile_features(pokopia_synthetic_save_proof PUBLIC cxx_std_20)
+target_compile_options(pokopia_synthetic_save_proof PRIVATE -Wall -Wextra -Werror)
+set_target_properties(pokopia_synthetic_save_proof PROPERTIES
+  CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(pokopia_synthetic_save_proof PUBLIC nxrt_android_core Threads::Threads)
+add_executable(pokopia_synthetic_save_probe main.cpp)
+target_link_libraries(pokopia_synthetic_save_probe PRIVATE pokopia_synthetic_save_proof)
+if(ANDROID)
+  add_library(pokopia_synthetic_save SHARED jni.cpp)
+  target_link_libraries(pokopia_synthetic_save PRIVATE pokopia_synthetic_save_proof log)
+  target_link_options(pokopia_synthetic_save PRIVATE
+    "-Wl,--no-undefined" "-Wl,-z,max-page-size=16384")
+endif()

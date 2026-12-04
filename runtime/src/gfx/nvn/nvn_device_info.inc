@@ -1,4 +1,6 @@
-// NVNdeviceInfo values for nvnDeviceGetInteger (NVN on Vulkan back end), one line per enumerator, in nvn.h order.
+// Console reference ceilings/ABI values for nvnDeviceGetInteger, not native capability claims.
+// api_device.cpp reconciles these with nvn_device_caps and the initialized Vulkan backend.
+// One line per enumerator, in nvn.h order.
 // Use: #define NVN_DEVICE_INFO_VALUE(name, value) ... then #include this file inside a function. LARGE is not listed.
 // Enum: src/gfx/nvn/third_party/nvn/nvn.h, NVNdeviceInfo (98 values, 0x00..0x61).
 // Sources, in trust order (values are a real Switch dump unless noted):

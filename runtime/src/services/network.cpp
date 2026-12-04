@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -395,6 +396,71 @@ std::shared_ptr<ipc::Service> make_bsd() {
     });
 }
 
+#ifndef _WIN32
+// POSIX bsd:s: client initialization only. Actual native-bridge SDK startup sends Cmd36 (send-PID, 16 input bytes, 4 output bytes)
+// and StartMonitoring (send-PID, 12 input bytes including wire padding, no output). Source-derived logical bodies are
+// {u32 config word, pad, u64 0} and {u64 0}. The answers are upstream's (u32 0, accepted); local bookkeeping allows one client
+// per process, released when its last session or domain reference closes. No socket, resolver or host network exists behind it,
+// so every other command, including legacy RegisterClient 0 and its transfer memory, stays unregistered (kStubService).
+struct BsdInit {
+    std::mutex mu;
+    uint64_t next_object = 1;
+    uint64_t client = 0;   // the registered IClient object, 0 when none
+};
+
+uint32_t bsd_init_request(const ipc::Request& req, size_t body, const char* what) {
+    if (!req.has_pid || req.in_size < body) {
+        NXLOG_W("net", "bsd:s %s requires a PID descriptor and a %zu-byte body", what, body);
+        return req.has_pid ? kernel::kInvalidSize : kernel::kInvalidCombination;
+    }
+    if (!req.in_copy.empty() || !req.in_move.empty()) {
+        NXLOG_W("net", "bsd:s %s takes no handles", what);
+        return kernel::kInvalidCombination;
+    }
+    NXLOG_I("net", "bsd:s cmd %u request: PID=%u input=%zu A=%zu B=%zu W=%zu X=%zu C=%zu copy=%zu move=%zu",
+            req.cmd, req.has_pid ? 1u : 0u, req.in_size, req.a.size(), req.b.size(), req.w.size(), req.x.size(),
+            req.c.size(), req.in_copy.size(), req.in_move.size());
+    return 0;
+}
+
+std::shared_ptr<ipc::Service> make_bsd_init(const std::shared_ptr<BsdInit>& state) {
+    uint64_t self = 0;
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        self = state->next_object++;
+    }
+    const auto released = [state, self] {
+        std::lock_guard<std::mutex> lk(state->mu);
+        if (state->client != self) return;
+        state->client = 0;
+        NXLOG_I("net", "bsd:s client closed: local registration released");
+    };
+    return tracked("nn::socket::sf::IClient", released, [state, self](ipc::Service& s) {
+        cmd(s, "bsd:s", 36, "Cmd36", [state, self](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            if (const uint32_t rc = bsd_init_request(req, 16, "Cmd36")) return rc;
+            std::lock_guard<std::mutex> lk(state->mu);
+            if (state->client) {
+                NXLOG_W("net", "bsd:s Cmd36: this process already has a registered client");
+                return kernel::kInvalidState;
+            }
+            state->client = self;
+            NXLOG_I("net", "bsd:s client registered (config word 0x%x); no sockets or host networking", req.arg<uint32_t>(0));
+            rsp.push<uint32_t>(0);
+            return 0;
+        });
+        cmd(s, "bsd:s", 1, "StartMonitoring", [state](ipc::Request& req, ipc::Response&) -> uint32_t {
+            if (const uint32_t rc = bsd_init_request(req, 8, "StartMonitoring")) return rc;
+            std::lock_guard<std::mutex> lk(state->mu);
+            if (!state->client) {
+                NXLOG_W("net", "bsd:s StartMonitoring without a registered client");
+                return kernel::kInvalidState;
+            }
+            return 0;
+        });
+    });
+}
+#endif
+
 // =============================================================================================================================================
 // ssl: ssl (ISslService). Switchbrew "SSL services". CreateContext answers. Connection calls fail with ssl InvalidSocket: there is no
 // socket to run TLS over. Local settings (options, session cache mode, ALPN, verify option) are accepted.
@@ -751,7 +817,21 @@ struct PctlEvents {
     ServiceEvent unlinked;
 };
 
-std::shared_ptr<ipc::Service> make_pctl_service() {
+std::shared_ptr<ipc::Service> make_pctl_service(bool initialized) {
+#ifndef _WIN32
+    struct State { std::mutex mutex; bool initialized = false; };
+    auto state = std::make_shared<State>();
+    state->initialized = initialized;
+    return make_iface("nn::pctl::detail::ipc::IParentalControlService", [state](ipc::Service& service) {
+        service.add_cmd(1, "Initialize", [state](ipc::Request&, ipc::Response&) -> uint32_t {
+            std::lock_guard lock(state->mutex);
+            state->initialized = true;
+            NXLOG_I("pctl", "initialized local service; no Horizon restrictions are configured; policy controls unavailable");
+            return 0;
+        });
+    });
+#else
+    (void)initialized;
     auto ev = std::make_shared<PctlEvents>();
     return make_iface("nn::pctl::detail::ipc::IParentalControlService", [ev](ipc::Service& s) {
         rows(s, "pctl", {
@@ -829,12 +909,13 @@ std::shared_ptr<ipc::Service> make_pctl_service() {
             return 0;
         });
     });
+#endif
 }
 
 std::shared_ptr<ipc::Service> make_pctl_factory() {
     return make_iface("nn::pctl::detail::ipc::IParentalControlServiceFactory", [](ipc::Service& s) {
-        auto create = [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-            rsp.push_object(make_pctl_service());
+        auto create = [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            rsp.push_object(make_pctl_service(req.cmd == 0));
             return 0;
         };
         cmd(s, "pctl", 0, "CreateService", create);
@@ -1275,6 +1356,11 @@ std::shared_ptr<ipc::Service> make_notif() {
 // Registration and reset.
 // =============================================================================================================================================
 
+void register_parental_control_service() {
+    for (const char* name : {"pctl", "pctl:s", "pctl:r", "pctl:a"})
+        add(name, [] { return make_pctl_factory(); });
+}
+
 void register_network() {
     const bool offline = config_get_bool("net", "offline", true);
     NXLOG_I("net", "network services: [net] offline=%s (no connection, no friends, no BCAT data in either mode)", offline ? "true" : "false");
@@ -1287,7 +1373,7 @@ void register_network() {
     add("nim:eca", [] { return make_nim_eca(); });
     for (const char* n : {"friend:u", "friend:v", "friend:m", "friend:s", "friend:a"}) add(n, [] { return make_friend_creator(); });
     for (const char* n : {"prepo:u", "prepo:a", "prepo:a2"}) add(n, [] { return make_prepo(); });
-    for (const char* n : {"pctl", "pctl:s", "pctl:r", "pctl:a"}) add(n, [] { return make_pctl_factory(); });
+    register_parental_control_service();
     for (const char* n : {"bcat:u", "bcat:a"}) add(n, [] { return make_bcat_creator(); });
     add("ldn:u", [] { return make_ldn_user_creator(); });
     for (const char* n : {"nsd:u", "nsd:a"}) add(n, [] { return make_nsd(); });
@@ -1297,6 +1383,40 @@ void register_network() {
     add("ngc:u", [] { return make_ngc(); });
     add("notif:a", [] { return make_notif(); });
 }
+
+#ifndef _WIN32
+void register_socket_service() {
+    auto state = std::make_shared<BsdInit>();
+    add("bsd:s", [state] { return make_bsd_init(state); });
+}
+
+void register_bcat_service() {
+    add("bcat:u", [] {
+        return make_iface("nn::bcat::detail::ipc::IServiceCreator", [](ipc::Service& s) {
+            cmd(s, "bcat", 0, "CreateBcatService", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+                if (!req.has_pid || req.in_size < sizeof(uint64_t)) {
+                    NXLOG_W("bcat", "CreateBcatService requires a PID descriptor and an 8-byte placeholder");
+                    return req.has_pid ? kernel::kInvalidSize : kernel::kInvalidCombination;
+                }
+                if (!req.in_copy.empty() || !req.in_move.empty() || !req.in_services.empty() ||
+                    !req.a.empty() || !req.b.empty() || !req.w.empty() || !req.x.empty() || !req.c.empty()) {
+                    NXLOG_W("bcat", "CreateBcatService takes no buffers, handles or input interfaces");
+                    return kernel::kInvalidCombination;
+                }
+                // The wire PID/body are placeholders, not host authentication. IPC owns the local child's lifetime.
+                // Do not expose upstream's empty-cache/completed-sync stand-ins on this child.
+                try {
+                    rsp.push_object(std::make_shared<ipc::Service>("nn::bcat::detail::ipc::IBcatService"));
+                } catch (const std::bad_alloc&) {
+                    NXLOG_W("bcat", "CreateBcatService: allocation failed");
+                    return kernel::kOutOfMemory;
+                }
+                return 0;
+            });
+        });
+    });
+}
+#endif
 
 void network_reset() {
     NetState& s = st();

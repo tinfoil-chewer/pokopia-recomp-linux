@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Thread registry and recent-file ring (declared in nxrt/diag.h).
-#include <windows.h>
+#include "../kernel/host_sync.h"
+#include "nxrt/log.h"
 
 #include <mutex>
 #include <string>
@@ -24,13 +25,17 @@ size_t g_files_next = 0, g_files_count = 0;
 }  // namespace
 
 size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid) {
+#ifdef _WIN32
     HANDLE real = nullptr;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &real,
                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+#endif
     ThreadRecord r;
     r.name = name ? name : "";
-    r.host_tid = GetCurrentThreadId();
+    r.host_tid = kernel::detail::host_thread_id();
+#ifdef _WIN32
     r.host_handle = real;
+#endif
     r.ctx = ctx;
     r.guest_tid = guest_tid;
     t_ctx = ctx;
@@ -49,8 +54,10 @@ size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid) {
 
 void diag_unregister_thread() {
     std::lock_guard<std::mutex> lk(g_lock);
-    if (t_index < g_threads.size() && g_threads[t_index].host_tid == GetCurrentThreadId()) {
+    if (t_index < g_threads.size() && g_threads[t_index].host_tid == kernel::detail::host_thread_id()) {
+#ifdef _WIN32
         if (g_threads[t_index].host_handle) CloseHandle(g_threads[t_index].host_handle);
+#endif
         g_threads[t_index] = ThreadRecord{};
     }
     t_index = ~size_t(0);
@@ -79,6 +86,10 @@ std::vector<ThreadRecord> diag_threads() {
 }
 
 std::vector<ThreadRecord> diag_threads_dup() {
+#ifndef _WIN32
+    NXLOG_E("diag", "native suspend/context handles are unavailable in POSIX runtime core; metadata only");
+    return diag_threads();
+#else
     std::lock_guard<std::mutex> lk(g_lock);
     std::vector<ThreadRecord> out;
     for (auto& t : g_threads) {
@@ -93,17 +104,21 @@ std::vector<ThreadRecord> diag_threads_dup() {
         out.push_back(std::move(r));
     }
     return out;
+#endif
 }
 
 void diag_threads_release(std::vector<ThreadRecord>& recs) {
+#ifdef _WIN32
     for (ThreadRecord& r : recs)
         if (r.host_handle) CloseHandle(static_cast<HANDLE>(r.host_handle));
+#endif
     recs.clear();
 }
 
 void diag_note_file(const char* what, const char* path) {
     char buf[600];
-    snprintf(buf, sizeof buf, "[%lu] %s %s", GetCurrentThreadId(), what ? what : "?", path ? path : "(null)");
+    snprintf(buf, sizeof buf, "[%lu] %s %s", static_cast<unsigned long>(kernel::detail::host_thread_id()),
+             what ? what : "?", path ? path : "(null)");
     std::lock_guard<std::mutex> lk(g_files_lock);
     g_files[g_files_next] = buf;
     g_files_next = (g_files_next + 1) % kRing;

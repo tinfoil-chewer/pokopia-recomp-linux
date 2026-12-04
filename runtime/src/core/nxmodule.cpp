@@ -4,8 +4,6 @@
 // addressing is the lifter's ABI 2 (recomp/include/nxrecomp/ctx.h NX_IMPORT_ID).
 #include "nxrt/nxmodule.h"
 
-#include <windows.h>
-
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -30,6 +28,7 @@ struct Entry {
     Module* image = nullptr;
     std::unique_ptr<std::atomic<uint64_t>[]> cache;   // per DynSym: resolved target, 0 = not resolved yet
     size_t ncache = 0;
+    uint32_t lifecycle_version = 0;
 };
 
 constexpr size_t kMaxListed = 64;
@@ -39,6 +38,7 @@ std::atomic<Entry*> g_list[kMaxListed];               // the same, for lock-free
 std::atomic<size_t> g_count{0};
 std::atomic<Entry*> g_by_index[kMaxModules];
 std::atomic<uint64_t> g_import_calls{0};
+bool g_require_lifecycle = false; // g_lock
 std::mutex g_type_lock;                               // resolved imported typeinfo slots (ABI 3 NxEh.type_syms), keyed by slot address
 std::unordered_map<const uint64_t*, uint64_t> g_type_cache;
 
@@ -114,13 +114,15 @@ uint64_t find_export(const char* name, const NxModule* except) {
 
 }  // namespace
 
-RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_version) {
+RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_version, uint32_t lifecycle_version) {
     if (!nx) return refuse(RegStatus::Invalid, nx, "null descriptor");
     if (abi_version != kAbiVersion)
         return refuse(RegStatus::AbiMismatch, nx, "lifted against ABI version %u, this runtime implements version %u (re-lift the module)", abi_version, kAbiVersion);
     if (const char* why = validate(nx)) return refuse(RegStatus::Invalid, nx, "%s", why);
 
     std::lock_guard<std::mutex> lk(g_lock);
+    if (lifecycle_version > 1 || (g_require_lifecycle && lifecycle_version != 1))
+        return refuse(RegStatus::AbiMismatch, nx, "unsupported or missing generated lifecycle capability %u", lifecycle_version);
     if (by_index(nx->index)) return refuse(RegStatus::DuplicateIndex, nx, "module index %u is already registered (%s)", nx->index, g_by_index[nx->index].load()->nx->name);
     for (size_t k = 0; k < g_count.load(); k++) {
         const NxModule* o = g_list[k].load()->nx;
@@ -141,6 +143,7 @@ RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_vers
     }
     auto e = std::make_unique<Entry>();
     e->nx = nx;
+    e->lifecycle_version = lifecycle_version;
     e->image = image;
     e->ncache = static_cast<size_t>(nx->nsyms);
     e->cache = std::make_unique<std::atomic<uint64_t>[]>(e->ncache ? e->ncache : 1);
@@ -184,6 +187,16 @@ std::vector<const NxModule*> nxmodules() {
     return v;
 }
 
+bool nxmodules_require_lifecycle() {
+    std::lock_guard<std::mutex> lk(g_lock);
+    const size_t count = g_count.load(std::memory_order_acquire);
+    if (!count) return false;
+    for (size_t i = 0; i < count; ++i)
+        if (g_list[i].load(std::memory_order_acquire)->lifecycle_version != 1) return false;
+    g_require_lifecycle = true;
+    return true;
+}
+
 void nxmodules_clear() {
     std::lock_guard<std::mutex> lk(g_lock);
     for (auto& s : g_by_index) s.store(nullptr);
@@ -193,6 +206,7 @@ void nxmodules_clear() {
         g_owned[k].reset();
     }
     g_import_calls = 0;
+    g_require_lifecycle = false;
     std::lock_guard<std::mutex> tk(g_type_lock);
     g_type_cache.clear();
 }

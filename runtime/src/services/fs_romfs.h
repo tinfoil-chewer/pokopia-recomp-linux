@@ -20,7 +20,10 @@ public:
     RomfsImage();
     ~RomfsImage();
     // Scans `host_dir` (recursively; names are taken as UTF-8 from the host paths) and builds the tables. False with *err set when the
-    // folder does not exist or an entry cannot be described. Replaces an earlier build.
+    // folder does not exist or an entry cannot be described. Replaces an earlier build; do not race build() with other calls.
+    // POSIX sources use read-only, descriptor-rooted opens: symlinks/special files and ".." in host_dir are rejected.
+    // File contents must remain stable for the image's lifetime; no snapshot or copy is made.
+    // Cached descriptors may still read their original files after those files are renamed or unlinked.
     bool build(const std::string& host_dir, std::string* err = nullptr);
     bool built() const;
     uint64_t size() const;                                  // total image size in bytes

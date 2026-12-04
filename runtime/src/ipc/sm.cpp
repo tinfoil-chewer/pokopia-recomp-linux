@@ -4,6 +4,7 @@
 // The same command ids serve as TIPC commands (message type - 16).
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "nxrt/ipc.h"
 #include "nxrt/kernel.h"
@@ -27,7 +28,15 @@ std::shared_ptr<Service> make_sm() {
         const std::string n(name);
         if (n.empty()) return kernel::make_result(21, 6);   // sm InvalidServiceName (0xC15)
         NXLOG_I("sm", "sm: GetServiceHandle(%s)", n.c_str());
-        rsp.push_object(make_service(n));                    // a move handle to the new session
+        auto service = make_service(n);
+#ifndef _WIN32
+        if (!service) return has_service(n) ? kernel::kOutOfResource : kernel::make_result(21, 2); // NotRegistered
+        if (service->is_stub()) {
+            NXLOG_W("sm", "GetServiceHandle(%s): refusing a placeholder service", n.c_str());
+            return kernel::kNotImplemented;
+        }
+#endif
+        rsp.push_object(std::move(service));                 // a move handle to the new session
         return 0;
     });
     s->add_cmd(2, "RegisterService", [](Request&, Response&) -> uint32_t {

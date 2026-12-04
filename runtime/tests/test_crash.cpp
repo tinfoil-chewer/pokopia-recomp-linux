@@ -7,6 +7,7 @@
 #include "nxrt/abi.h"
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/memory.h"
 #include "nxrt/symbols.h"
 
 #include <windows.h>
@@ -48,9 +49,9 @@ struct GuestFixture {
         nxrt::reg(&ctx, 2) = 0x0003333344445555ull;
         nxrt::reg(&ctx, 29) = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&frames[0]));
         nxrt::lr(&ctx) = 0x7100000aaaull;
-        nxrt::sp(&ctx) = 0x7e00001000ull;
+        nxrt::sp(&ctx) = nxrt::mem::layout().kernel_base + 0x1000;
         nxrt::tpidr_el0(&ctx) = 0x0000000000abcdefull;
-        nxrt::tpidrro_el0(&ctx) = 0x7e00000100ull;
+        nxrt::tpidrro_el0(&ctx) = nxrt::mem::layout().kernel_base + 0x100;
         // frame 0 -> frame 1 -> frame 2 (end). Each record is {saved x29, saved x30}.
         frames[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&frames[2]));
         frames[1] = 0x7100000111ull;

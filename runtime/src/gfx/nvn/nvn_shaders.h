@@ -84,6 +84,7 @@ enum class DescriptorType : uint32_t {
     StorageTexelBuffer = 5,
     UniformBuffer = 6,
     StorageBuffer = 7,
+    InputAttachment = 10,
 };
 
 enum class ScalarType : uint8_t { Other, Float, Sint, Uint, Bool };
@@ -242,6 +243,13 @@ struct ShaderInfo {
     uint32_t push_bytes = 0;
 };
 
+inline bool has_input_attachment(const ShaderInfo* shader) {
+    if (shader)
+        for (const auto& binding : shader->refl.bindings)
+            if (binding.type == DescriptorType::InputAttachment) return true;
+    return false;
+}
+
 // Builds a ShaderInfo from a code block, its control section and the SPIR-V words (no I/O). `resources` = the
 // block's results.tsv resources column, or null (storage buffer c[0] offsets then stay -1).
 // `pre_refl`: the reflection of these words with the resources record already applied (the boot preload made it); then neither
@@ -285,8 +293,10 @@ public:
     size_t missing() const;  // hashes asked for that have no usable .spv (or do not reflect)
     bool is_open() const;
     const std::string& dir() const;
+    uint32_t subgroup_size() const;  // Explicit translation specialization; zero means unspecified, not device-native.
 
 private:
+    uint32_t subgroup_size_ = 0;
     // No lock held while it runs: takes the preloaded words (waiting for a worker that is reading this very file) or reads the .spv
     // itself, builds the ShaderInfo, and only then inserts it under lock_ (if another thread inserted the hash first, that one wins).
     // `record`: the resources column of this block's results.tsv line, or null.
@@ -319,7 +329,11 @@ private:
     void pack_prefetch();                                              // own thread
     void preload_done();                                               // the last preload worker as it ends
     void pack_build(size_t missing);                                   // own thread
+#ifdef _WIN32
     void* pack_file_ = nullptr;                                        // HANDLE of preload.pack; set in open(), then read-only
+#else
+    int pack_file_ = -1;                                               // POSIX descriptor; set in open(), then read-only
+#endif
     uint64_t pack_data_end_ = 0;
     std::unordered_map<std::string, PackEntry> pack_;                  // the usable entries; set in open(), then read-only
     std::atomic<bool> pack_stop_{false};
@@ -358,7 +372,8 @@ private:
 
 // The process-wide cache. Opens itself on first use from config [nvn] shader_cache (environment NXRT_NVN_SHADER_CACHE);
 // if that is empty, the first of ./shader_cache/spirv and <executable folder>/shader_cache/spirv that has a
-// results.tsv. A failed open is logged once and every find returns null.
+// results.tsv. Android requires an explicit path: app_process is not the APK's cache location.
+// A failed open is logged once and every find returns null.
 ShaderCache& shader_cache();
 
 }  // namespace nxrt::nvn::be

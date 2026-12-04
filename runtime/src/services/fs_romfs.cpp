@@ -5,14 +5,26 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#if !defined(_WIN32) && !defined(_FILE_OFFSET_BITS)
+#define _FILE_OFFSET_BITS 64
+#endif
 #include "fs_romfs.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -22,7 +34,9 @@
 
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
+#ifdef _WIN32
 #include "nxrt/write_watch.h"
+#endif
 
 namespace nxrt::services::fs {
 namespace {
@@ -36,7 +50,9 @@ constexpr uint64_t kFileFixed = 0x20;       // file entry without its name
 constexpr size_t kMaxName = 255;            // bytes of UTF-8 in one name
 constexpr size_t kMaxPath = 0x300;          // SDK FS_MAX_PATH (0x301 with the terminator); the path counts its leading '/'
 constexpr size_t kOpenFiles = 16;           // host files kept open by the cache
+#ifdef _WIN32
 constexpr size_t kLongPath = 240;           // host paths this long or longer get the \\?\ prefix
+#endif
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 uint64_t pad4(size_t n) { return align_up(n, 4); }
@@ -68,6 +84,9 @@ uint64_t bucket_count(uint64_t n) {
     return c;
 }
 
+#ifdef _WIN32
+using HostPath = std::wstring;
+
 bool to_utf8(const std::wstring& w, std::string& out) {
     out.clear();
     if (w.empty()) return true;
@@ -93,12 +112,75 @@ std::wstring long_path(std::wstring p) {
     if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
     return L"\\\\?\\" + p;
 }
+#else
+using HostPath = std::string;
+static_assert(sizeof(off_t) >= 8, "RomFS requires 64-bit positioned I/O");
+
+struct PosixFd {
+    int h;
+    explicit PosixFd(int fd) : h(fd) {}
+    PosixFd(const PosixFd&) = delete;
+    PosixFd& operator=(const PosixFd&) = delete;
+    ~PosixFd() { if (h >= 0) close(h); }
+};
+
+#ifdef O_PATH
+// Android's app-data ancestors permit traversal but not directory listing.
+constexpr int kDirectorySearchAccess = O_PATH;
+#else
+constexpr int kDirectorySearchAccess = O_RDONLY;
+#endif
+
+// Walk every component, including the configured root's ancestors, without following symlinks.
+// The retained root descriptor also pins the tree if the root pathname is later replaced.
+std::shared_ptr<PosixFd> open_beneath(int base, const std::string& path, bool directory) {
+    if (path.empty() || path.find('\0') != std::string::npos) return {};
+    auto dir = std::make_shared<PosixFd>(openat(base, ".", kDirectorySearchAccess | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (dir->h < 0) return {};
+    size_t start = 0;
+    while (start < path.size()) {
+        const size_t slash = path.find('/', start);
+        const size_t end = slash == std::string::npos ? path.size() : slash;
+        const std::string component = path.substr(start, end - start);
+        const bool last = end == path.size();
+        if (component.empty() || component == "..") return {};
+        int flags = (last ? O_RDONLY : kDirectorySearchAccess) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+        if (!last || directory) flags |= O_DIRECTORY;
+        auto next = std::make_shared<PosixFd>(openat(dir->h, component.c_str(), flags));
+        if (next->h < 0) return {};
+        dir = std::move(next);
+        start = end + 1;
+    }
+    return dir;
+}
+
+std::shared_ptr<PosixFd> open_root(const std::string& path) {
+    if (path.empty() || path.find('\0') != std::string::npos) return {};
+    const bool absolute = path.front() == '/';
+    PosixFd base(open(absolute ? "/" : ".", kDirectorySearchAccess | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (base.h < 0) return {};
+    // Empty and "." components are harmless in a root path; ".." remains forbidden.
+    std::string clean;
+    size_t at = 0;
+    while (at < path.size()) {
+        const size_t end = path.find('/', at);
+        const std::string c = path.substr(at, end == std::string::npos ? end : end - at);
+        if (!c.empty() && c != ".") {
+            if (!clean.empty()) clean += '/';
+            clean += c;
+        }
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    return open_beneath(base.h, clean.empty() ? "." : clean, true);
+}
+#endif
 
 // One folder or file of the host tree. Layout fields are filled in once the tree is complete.
 struct Node {
     std::string name;            // UTF-8; empty for the root
     std::string path;            // image path: "" for the root, "/a/b" otherwise
-    std::wstring host;           // host path to open
+    HostPath host;               // Windows: absolute host path; POSIX: relative to the retained root descriptor
     bool is_dir = false;
     uint64_t size = 0;           // files only
     std::vector<Node> kids;      // sorted by name bytes
@@ -113,6 +195,7 @@ struct Node {
 std::string shown(const Node& n) { return n.path.empty() ? std::string("/") : n.path; }
 
 // Fills dir.kids from the host folder dir.host, recursively. False with msg set at the first entry that cannot be described.
+#ifdef _WIN32
 bool scan(Node& dir, std::string& msg) {
     std::error_code ec;
     std::filesystem::directory_iterator it(std::filesystem::path(dir.host), ec);
@@ -171,6 +254,64 @@ bool scan(Node& dir, std::string& msg) {
     std::sort(dir.kids.begin(), dir.kids.end(), [](const Node& a, const Node& b) { return a.name < b.name; });
     return true;
 }
+#else
+bool scan(Node& dir, std::string& msg, int fd) {
+    const int copy = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    const auto close_dir = [](DIR* entries) { closedir(entries); };
+    std::unique_ptr<DIR, decltype(close_dir)> entries(copy < 0 ? nullptr : fdopendir(copy), close_dir);
+    if (!entries) {
+        if (copy >= 0) close(copy);
+        msg = "cannot read folder " + shown(dir);
+        return false;
+    }
+    for (;;) {
+        errno = 0;
+        const dirent* e = readdir(entries.get());
+        if (!e) {
+            if (!errno) break;
+            msg = "cannot read folder " + shown(dir);
+            return false;
+        }
+        const std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        Node k;
+        k.name = name;
+        k.path = dir.path + "/" + name;
+        k.host = dir.host.empty() ? name : dir.host + "/" + name;
+        if (name.empty() || name.size() > kMaxName || k.path.size() > kMaxPath) {
+            msg = "name or path too long for a RomFS: " + k.path;
+            return false;
+        }
+        struct stat expected{};
+        if (fstatat(fd, name.c_str(), &expected, AT_SYMLINK_NOFOLLOW) != 0 ||
+            (!S_ISDIR(expected.st_mode) && !S_ISREG(expected.st_mode))) {
+            msg = "not a regular file or folder (symlinks are forbidden): " + k.path;
+            return false;
+        }
+        // O_NONBLOCK prevents a swapped FIFO from blocking before fstat can reject it.
+        const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK |
+                          (S_ISDIR(expected.st_mode) ? O_DIRECTORY : 0);
+        PosixFd child(openat(fd, name.c_str(), flags));
+        struct stat st{};
+        if (child.h < 0 || fstat(child.h, &st) != 0 || st.st_dev != expected.st_dev || st.st_ino != expected.st_ino) {
+            msg = "cannot open entry (symlinks are forbidden): " + k.path;
+            return false;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            k.is_dir = true;
+            if (!scan(k, msg, child.h)) return false;
+        } else if (S_ISREG(st.st_mode) && st.st_size >= 0) {
+            k.size = static_cast<uint64_t>(st.st_size);
+        } else {
+            msg = "not a regular file or folder: " + k.path;
+            return false;
+        }
+        dir.kids.push_back(std::move(k));
+    }
+    std::sort(dir.kids.begin(), dir.kids.end(), [](const Node& a, const Node& b) { return a.name < b.name; });
+    return true;
+}
+#endif
 
 void flatten(Node& n, std::vector<Node*>& dirs, std::vector<Node*>& files) {
     for (Node& k : n.kids) {
@@ -193,7 +334,7 @@ struct Segment {
 };
 
 struct FileRec {
-    std::wstring host;
+    HostPath host;
     uint64_t size = 0;
     uint64_t image_off = 0;
     std::string path;            // path inside the image ("/a/b.bin"), for the first-read note
@@ -201,6 +342,9 @@ struct FileRec {
 
 // Everything build() produces. Replaced as a whole.
 struct Layout {
+#ifndef _WIN32
+    std::shared_ptr<PosixFd> root;
+#endif
     bool built = false;
     uint64_t size = 0;
     RomfsImage::Stats stats;
@@ -214,6 +358,7 @@ struct Layout {
 // Lays out the host folder: entries sorted by full path in each table, file data in that order, 16-byte aligned.
 bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
     std::string msg;
+#ifdef _WIN32
     std::wstring wdir;
     if (!to_wide(host_dir, wdir)) {
         if (err) *err = "host folder name is empty or not valid UTF-8";
@@ -229,6 +374,16 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
     root.is_dir = true;
     root.host = long_path(abs.wstring());
     if (!scan(root, msg)) {
+#else
+    L.root = open_root(host_dir);
+    if (!L.root) {
+        if (err) *err = "cannot open source folder without symlinks or '..': " + host_dir;
+        return false;
+    }
+    Node root;
+    root.is_dir = true;
+    if (!scan(root, msg, L.root->h)) {
+#endif
         if (err) *err = msg;
         return false;
     }
@@ -366,6 +521,7 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
 
 // One host file kept open. The box closes its handle when the last reader and the cache have let go of it.
 struct HandleBox {
+#ifdef _WIN32
     HANDLE h = INVALID_HANDLE_VALUE;
     HandleBox() = default;
     HandleBox(const HandleBox&) = delete;
@@ -373,6 +529,9 @@ struct HandleBox {
     ~HandleBox() {
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
+#else
+    std::shared_ptr<PosixFd> fd;
+#endif
 };
 
 struct OpenSlot {
@@ -410,11 +569,19 @@ struct RomfsImage::Impl {
             }
         }
         const FileRec& f = l.files[idx];
+#ifdef _WIN32
         HANDLE h = CreateFileW(f.host.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return nullptr;
         auto box = std::make_shared<HandleBox>();
         box->h = h;
+#else
+        auto fd = open_beneath(l.root->h, f.host, false);
+        struct stat st{};
+        if (!fd || fstat(fd->h, &st) != 0 || !S_ISREG(st.st_mode)) return nullptr;
+        auto box = std::make_shared<HandleBox>();
+        box->fd = std::move(fd);
+#endif
         if (cache.size() < kOpenFiles) {
             cache.push_back(OpenSlot{idx, ++tick, box});
         } else {
@@ -425,12 +592,15 @@ struct RomfsImage::Impl {
         return box;
     }
 
-    // Positioned reads (OVERLAPPED offset), so concurrent readers of one handle need no seek lock.
+    // Positioned reads, so concurrent readers of one handle need no seek lock.
     bool read_host(uint32_t idx, uint64_t ofs, uint8_t* out, uint64_t n) const {
         std::shared_ptr<HandleBox> box = acquire(idx);
         if (!box) return false;
+#ifdef _WIN32
         const mem::ww::OsWriteScope ws(out, n);   // ReadFile fails on a page the write tracker made read-only
+#endif
         while (n > 0) {
+#ifdef _WIN32
             const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n, 1ull << 30));
             OVERLAPPED ov{};
             ov.Offset = static_cast<DWORD>(ofs & 0xFFFFFFFFull);
@@ -441,6 +611,16 @@ struct RomfsImage::Impl {
             out += chunk;
             ofs += chunk;
             n -= chunk;
+#else
+            if (ofs > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) return false;
+            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(n, 1ull << 30));
+            const ssize_t got = pread(box->fd->h, out, chunk, static_cast<off_t>(ofs));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;  // including EOF after a source file shrank
+            out += got;
+            ofs += static_cast<uint64_t>(got);
+            n -= static_cast<uint64_t>(got);
+#endif
         }
         return true;
     }

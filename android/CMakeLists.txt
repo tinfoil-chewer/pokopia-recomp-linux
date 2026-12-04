@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+cmake_minimum_required(VERSION 3.25)
+project(pokopia_android_component LANGUAGES CXX)
+
+if(ANDROID AND NOT ANDROID_ABI STREQUAL "arm64-v8a")
+    message(FATAL_ERROR "The Android component proof targets arm64-v8a only")
+endif()
+
+add_executable(pokopia_hipc_probe hipc_probe.cpp ../runtime/src/ipc/hipc.cpp)
+target_include_directories(pokopia_hipc_probe PRIVATE ../runtime/include ../runtime/tests)
+target_compile_features(pokopia_hipc_probe PRIVATE cxx_std_20)
+set_target_properties(pokopia_hipc_probe PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_options(pokopia_hipc_probe PRIVATE -Wall -Wextra -Werror)
+
+add_subdirectory(core)
+add_executable(pokopia_memory_probe memory_probe.cpp probe_log.cpp)
+target_link_libraries(pokopia_memory_probe PRIVATE nxrt_posix_memory)
+if(NOT CMAKE_CROSSCOMPILING)
+  target_compile_definitions(pokopia_memory_probe PRIVATE NXRT_TEST_MMAP_WRAP)
+  target_link_options(pokopia_memory_probe PRIVATE "-Wl,--wrap=mmap")
+endif()
+set_target_properties(pokopia_memory_probe PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_options(pokopia_memory_probe PRIVATE -Wall -Wextra -Werror)
+
+enable_testing()
+if(NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME android_hipc_component COMMAND pokopia_hipc_probe)
+    add_test(NAME android_guest_memory COMMAND pokopia_memory_probe)
+    set_tests_properties(android_guest_memory PROPERTIES TIMEOUT 30)
+endif()

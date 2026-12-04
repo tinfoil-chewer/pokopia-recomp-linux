@@ -10,8 +10,6 @@
 //   auto sub = fs.sub(r);                              // the interface returned as a move handle
 //   ... Args().u32(1).u64(2) packs inputs, Reply::get<uint32_t>(0) reads outputs ...
 #pragma once
-#include <malloc.h>
-
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -91,9 +89,9 @@ struct Reply {
 
 // A 16-byte aligned 0x1000-byte message buffer, like the TLS region.
 struct MsgBuf {
-    uint32_t* p;
-    MsgBuf() : p(static_cast<uint32_t*>(_aligned_malloc(0x1000, 16))) { std::memset(p, 0, 0x1000); }
-    ~MsgBuf() { _aligned_free(p); }
+    alignas(16) uint32_t storage[0x1000 / sizeof(uint32_t)]{};
+    uint32_t* p = storage;
+    MsgBuf() = default;
     MsgBuf(const MsgBuf&) = delete;
     MsgBuf& operator=(const MsgBuf&) = delete;
 };

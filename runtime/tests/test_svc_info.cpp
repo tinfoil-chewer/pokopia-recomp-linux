@@ -67,13 +67,13 @@ NXTEST(info_core_and_priority_masks) {
 NXTEST(info_alias_and_heap_regions) {
     Result r = call(kSvcGetInfo, 2);
     CHECK_EQ(r.rc, 0u);
-    CHECK_EQ(r.x1, nxrt::mem::kAliasBase);
+    CHECK_EQ(r.x1, nxrt::mem::layout().alias_base);
     r = call(kSvcGetInfo, 3);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(r.x1, nxrt::mem::kAliasSize);
     r = call(kSvcGetInfo, 4);
     CHECK_EQ(r.rc, 0u);
-    CHECK_EQ(r.x1, nxrt::mem::kHeapBase);
+    CHECK_EQ(r.x1, nxrt::mem::layout().heap_base);
     r = call(kSvcGetInfo, 5);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(r.x1, nxrt::mem::kHeapMax);
@@ -135,7 +135,7 @@ NXTEST(info_aslr_and_stack_regions) {
     CHECK_EQ(r.x1, 0x7FF8000000ull);
     r = call(kSvcGetInfo, 14);
     CHECK_EQ(r.rc, 0u);
-    CHECK_EQ(r.x1, nxrt::mem::kStackBase);
+    CHECK_EQ(r.x1, nxrt::mem::layout().stack_base);
     r = call(kSvcGetInfo, 15);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(r.x1, nxrt::mem::kStackSize);

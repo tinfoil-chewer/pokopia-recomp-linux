@@ -16,6 +16,8 @@
 
 namespace nxrt::audren {
 
+bool PrepareHostAudioOutput(uint32_t sampleRate, uint32_t channelCount);
+
 class HostAudioDevice : public IHardwareDevice {
   public:
     // `channelCount` is 2 or 6. The sink is opened lazily, on the first AppendBuffer.

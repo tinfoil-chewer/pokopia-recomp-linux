@@ -10,8 +10,17 @@
 // neither the names nor the numbers carry is the c[0] offset a storage buffer's address was loaded from; that comes
 // from the harness's results.tsv (apply_harness).
 #include "nvn_shaders.h"
+#include "nvn_subgroup.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <limits>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -546,7 +555,9 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         } else if (t->op == OpTypeImage) {
             b.image = image_shape(t);
             bool storage = b.image.sampled == 2;
-            if (b.image.dim == kDimBuffer)
+            if (b.image.dim == 6)
+                b.type = DescriptorType::InputAttachment;
+            else if (b.image.dim == kDimBuffer)
                 b.type = storage ? DescriptorType::StorageTexelBuffer : DescriptorType::UniformTexelBuffer;
             else
                 b.type = storage ? DescriptorType::StorageImage : DescriptorType::SampledImage;
@@ -871,7 +882,7 @@ std::string column_text(std::string_view line, int col) {
 // Layout, little endian: PackHeader, the frames, then `count` PackDiskEntry. line_hash is FNV-1a 64 of the shader's results.tsv line when
 // the entry was written: an entry whose line has changed since (the shader was translated again) is not used, its .spv file is.
 // The runtime writes the pack itself: when a run's boot preload is done and the order file lists shaders the pack lacks, a background
-// thread (lowest priority) writes <dir>.preload.pack.new from the pack's own frames and the missing .spv files; the next start renames it to
+// thread (lowest priority on Windows) writes <dir>.preload.pack.new from the pack's own frames and the missing .spv files; the next start renames it to
 // preload.pack before opening it (the open pack is never replaced under a running game). [nvn] shader_pack = 0: no pack, read or written.
 constexpr char kPackMagic[8] = {'N', 'X', 'S', 'P', 'A', 'C', 'K', '1'};
 constexpr uint32_t kPackVersion = 1;
@@ -912,6 +923,7 @@ uint64_t fnv1a64(std::string_view s) {
     return h;
 }
 
+#ifdef _WIN32
 std::wstring widen(const std::string& s) {
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
     std::wstring w(static_cast<size_t>(std::max(n, 0)), L'\0');
@@ -928,6 +940,55 @@ bool read_at(void* file, uint64_t off, void* dst, uint32_t n) {
     return ReadFile(static_cast<HANDLE>(file), dst, n, &got, &ov) && got == n;
 }
 
+bool pack_is_open(void* file) { return file != nullptr; }
+#else
+int open_pack_file(const std::string& path, int flags) {
+    int fd;
+    do {
+        fd = ::open(path.c_str(), flags | O_CLOEXEC, 0600);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+bool pack_is_open(int file) { return file >= 0; }
+
+bool read_at(int file, uint64_t off, void* dst, uint32_t n) {
+    const uint64_t max_offset = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (off > max_offset || n > max_offset - off) {
+        errno = EOVERFLOW;
+        return false;
+    }
+    auto* p = static_cast<char*>(dst);
+    size_t left = n;
+    while (left) {
+        const size_t want = std::min(left, static_cast<size_t>(std::numeric_limits<ssize_t>::max()));
+        const ssize_t got = ::pread(file, p, want, static_cast<off_t>(off));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;  // EOF is a truncated pack, not a successful short read.
+        p += got;
+        off += static_cast<uint64_t>(got);
+        left -= static_cast<size_t>(got);
+    }
+    return true;
+}
+
+bool write_all(int file, const void* src, size_t n) {
+    const auto* p = static_cast<const char*>(src);
+    while (n) {
+        const size_t want = std::min(n, static_cast<size_t>(std::numeric_limits<ssize_t>::max()));
+        const ssize_t put = ::write(file, p, want);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) {
+            if (put == 0) errno = EIO;
+            return false;
+        }
+        p += put;
+        n -= static_cast<size_t>(put);
+    }
+    return true;
+}
+#endif
+
 uint64_t now_ms() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
@@ -937,6 +998,7 @@ uint64_t now_ms() {
 // open(), lock_ held: results_ and lines_ are in place.
 void ShaderCache::pack_open() {
     if (!pack_enabled()) return;
+#ifdef _WIN32
     const std::wstring path = widen(pack_path(dir_, "")), fresh = widen(pack_path(dir_, ".new"));
     if (GetFileAttributesW(fresh.c_str()) != INVALID_FILE_ATTRIBUTES && !MoveFileExW(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
         NXLOG_W("nvn", "shader pack: preload.pack.new could not replace preload.pack (error %lu)", static_cast<unsigned long>(GetLastError()));
@@ -944,13 +1006,37 @@ void ShaderCache::pack_open() {
     if (f == INVALID_HANDLE_VALUE) return;
     PackHeader h = {};
     LARGE_INTEGER size = {};
-    const bool head_ok = GetFileSizeEx(f, &size) && read_at(f, 0, &h, sizeof h) && !std::memcmp(h.magic, kPackMagic, sizeof h.magic) &&
+    const bool size_ok = GetFileSizeEx(f, &size) && size.QuadPart >= 0;
+    const uint64_t file_size = static_cast<uint64_t>(size.QuadPart);
+#else
+    const std::string path = pack_path(dir_, ""), fresh = pack_path(dir_, ".new");
+    if (::rename(fresh.c_str(), path.c_str()) != 0 && errno != ENOENT)
+        NXLOG_W("nvn", "shader pack: preload.pack.new could not replace preload.pack: %s", std::strerror(errno));
+    const int f = open_pack_file(path, O_RDONLY);
+    if (f < 0) {
+        if (errno != ENOENT) NXLOG_W("nvn", "shader pack: cannot open %s: %s", path.c_str(), std::strerror(errno));
+        return;
+    }
+    PackHeader h = {};
+    struct stat size = {};
+    int stat_result;
+    do {
+        stat_result = ::fstat(f, &size);
+    } while (stat_result < 0 && errno == EINTR);
+    const bool size_ok = stat_result == 0 && S_ISREG(size.st_mode) && size.st_size >= 0;
+    const uint64_t file_size = static_cast<uint64_t>(size.st_size);
+#endif
+    const bool head_ok = size_ok && read_at(f, 0, &h, sizeof h) && !std::memcmp(h.magic, kPackMagic, sizeof h.magic) &&
                          h.version == kPackVersion && h.count <= 1000000 && h.index_offset >= sizeof h &&
-                         h.index_offset + uint64_t{h.count} * sizeof(PackDiskEntry) == static_cast<uint64_t>(size.QuadPart);
+                         h.index_offset <= file_size && uint64_t{h.count} * sizeof(PackDiskEntry) == file_size - h.index_offset;
     std::vector<PackDiskEntry> idx(head_ok ? h.count : 0);
     if (!head_ok || (h.count && !read_at(f, h.index_offset, idx.data(), static_cast<uint32_t>(idx.size() * sizeof(PackDiskEntry))))) {
         NXLOG_W("nvn", "shader pack: preload.pack is not a pack this runtime reads: the .spv files are read (and a new pack written)");
+#ifdef _WIN32
         CloseHandle(f);
+#else
+        ::close(f);
+#endif
         return;
     }
     size_t stale = 0;
@@ -959,7 +1045,8 @@ void ShaderCache::pack_open() {
         std::string hash(e.hash, sizeof e.hash);
         auto ln = lines_.find(hash);
         if (ln == lines_.end() || fnv1a64(std::string_view(results_.data() + ln->second.first, ln->second.second)) != e.line_hash ||
-            e.offset < sizeof h || e.csize == 0 || e.offset + e.csize > h.index_offset || e.usize == 0 || e.usize % 4 || e.usize > (64u << 20)) {
+            e.offset < sizeof h || e.offset > h.index_offset || e.csize == 0 || e.csize > h.index_offset - e.offset ||
+            e.usize == 0 || e.usize % 4 || e.usize > (64u << 20)) {
             stale++;
             continue;
         }
@@ -974,7 +1061,7 @@ void ShaderCache::pack_open() {
 }
 
 bool ShaderCache::pack_read(const std::string& hash, std::string& out) {
-    if (!pack_file_) return false;
+    if (!pack_is_open(pack_file_)) return false;
     auto it = pack_.find(hash);
     if (it == pack_.end()) return false;
     const PackEntry& e = it->second;
@@ -1005,23 +1092,36 @@ bool ShaderCache::read_spv(const std::string& hash, std::string& out) {
     return read_file(dir_ + "/" + hash + ".spv", out);
 }
 
-// Reads the frames front to back on its own handle, ahead of the workers: one sequential read of the card, whose data the workers' reads
-// then find in the operating system's cache.
+// Reads the frames front to back, ahead of the workers: one sequential read of the card, whose data the workers' reads
+// then find in the operating system's cache. POSIX pread shares the open descriptor without changing any file position.
 void ShaderCache::pack_prefetch() {
     log_set_thread_name("nvn-pack-read");
     const uint64_t t0 = now_ms();
+#ifdef _WIN32
     HANDLE f = CreateFileW(widen(pack_path(dir_, "")).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
+#endif
     std::vector<char> buf(8u << 20);
     uint64_t off = 0;
     while (off < pack_data_end_ && !pack_stop_.load(std::memory_order_relaxed)) {
+#ifdef _WIN32
         DWORD got = 0;
         const DWORD want = static_cast<DWORD>(std::min<uint64_t>(buf.size(), pack_data_end_ - off));
         if (!ReadFile(f, buf.data(), want, &got, nullptr) || got == 0) break;
         off += got;
+#else
+        const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(buf.size(), pack_data_end_ - off));
+        if (!read_at(pack_file_, off, buf.data(), want)) {
+            NXLOG_W("nvn", "shader pack: sequential prefetch stopped by a read error or unexpected EOF");
+            break;
+        }
+        off += want;
+#endif
     }
+#ifdef _WIN32
     CloseHandle(f);
+#endif
     const uint64_t ms = std::max<uint64_t>(1, now_ms() - t0);
     NXLOG_I("nvn", "shader pack: read %llu MiB in %.1f s (%.0f MB/s)", static_cast<unsigned long long>(off >> 20), ms / 1000.0,
             static_cast<double>(off) / 1000.0 / static_cast<double>(ms));
@@ -1038,15 +1138,29 @@ void ShaderCache::preload_done() {
 // while the prepared shaders the game has not taken fill [nvn] shader_preload_mb, and may then never end), so the boot reads come first.
 void ShaderCache::pack_build(size_t missing) {
     log_set_thread_name("nvn-pack-write");
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#endif
     while (pre_live_.load() > 0 && now_ms() - pre_start_ms_ < 90000) {
         if (pack_stop_.load()) return;
+#ifdef _WIN32
         Sleep(250);
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+#endif
     }
     const uint64_t t0 = now_ms();
+#ifdef _WIN32
     const std::string tmp_path = pack_path(dir_, ".tmp");
     const std::wstring tmp = widen(tmp_path), out = widen(pack_path(dir_, ".new"));
+#else
+    // Distinct builders must never truncate or unlink each other's unfinished pack.
+    static std::atomic<uint64_t> next_file{0};
+    const std::string tmp_path = pack_path(dir_, ".tmp") + "." + std::to_string(::getpid()) + "." + std::to_string(next_file.fetch_add(1));
+    const std::string out = pack_path(dir_, ".new");
+#endif
     NXLOG_I("nvn", "shader pack: writing preload.pack.new (%zu shaders of the order file, %zu not in preload.pack yet)", pre_list_.size(), missing);
+#ifdef _WIN32
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
         NXLOG_W("nvn", "shader pack: cannot create %s (error %lu)", tmp_path.c_str(), static_cast<unsigned long>(GetLastError()));
@@ -1056,6 +1170,14 @@ void ShaderCache::pack_build(size_t missing) {
         DWORD w = 0;
         return WriteFile(f, p, static_cast<DWORD>(n), &w, nullptr) && w == n;
     };
+#else
+    const int f = open_pack_file(tmp_path, O_WRONLY | O_CREAT | O_EXCL);
+    if (f < 0) {
+        NXLOG_W("nvn", "shader pack: cannot create %s: %s", tmp_path.c_str(), std::strerror(errno));
+        return;
+    }
+    auto put = [f](const void* p, size_t n) { return write_all(f, p, n); };
+#endif
     PackHeader h = {};
     std::memcpy(h.magic, kPackMagic, sizeof h.magic);
     h.version = kPackVersion;
@@ -1120,9 +1242,21 @@ void ShaderCache::pack_build(size_t missing) {
     if (ok) {
         h.count = static_cast<uint32_t>(idx.size());
         h.index_offset = off;
+        ok = put(idx.data(), idx.size() * sizeof(PackDiskEntry));
+#ifdef _WIN32
         LARGE_INTEGER zero = {};
-        ok = put(idx.data(), idx.size() * sizeof(PackDiskEntry)) && SetFilePointerEx(f, zero, nullptr, FILE_BEGIN) && put(&h, sizeof h);
+        ok = ok && SetFilePointerEx(f, zero, nullptr, FILE_BEGIN) && put(&h, sizeof h);
+#else
+        if (ok) {
+            off_t seek_result;
+            do {
+                seek_result = ::lseek(f, 0, SEEK_SET);
+            } while (seek_result < 0 && errno == EINTR);
+            ok = seek_result == 0 && put(&h, sizeof h);
+        }
+#endif
     }
+#ifdef _WIN32
     ok = ok && FlushFileBuffers(f);   // on the card before the rename: a card pulled early leaves the old pack, never half a new one
     CloseHandle(f);
     if (!ok || !MoveFileExW(tmp.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING)) {
@@ -1130,6 +1264,23 @@ void ShaderCache::pack_build(size_t missing) {
         if (!pack_stop_.load()) NXLOG_W("nvn", "shader pack: writing preload.pack.new failed (error %lu)", static_cast<unsigned long>(GetLastError()));
         return;
     }
+#else
+    if (ok) {
+        int sync_result;
+        do {
+            sync_result = ::fsync(f);
+        } while (sync_result < 0 && errno == EINTR);
+        ok = sync_result == 0;
+    }
+    // Do not retry close after EINTR: Linux/Android have already released the descriptor.
+    const int close_result = ::close(f);
+    ok = ok && close_result == 0;
+    if (!ok || ::rename(tmp_path.c_str(), out.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+        if (!pack_stop_.load()) NXLOG_W("nvn", "shader pack: writing preload.pack.new failed; the existing pack is unchanged");
+        return;
+    }
+#endif
     NXLOG_I("nvn", "shader pack: wrote preload.pack.new in %.1f s: %zu shaders (%zu from preload.pack, %zu compressed, %zu skipped), "
                    "%llu MiB of SPIR-V in %llu MiB; it is used from the next start", (now_ms() - t0) / 1000.0, idx.size(), reused, compressed, skipped,
             static_cast<unsigned long long>(raw_total >> 20), static_cast<unsigned long long>(off >> 20));
@@ -1138,6 +1289,21 @@ void ShaderCache::pack_build(size_t missing) {
 bool ShaderCache::open(const std::string& dir) {
     std::lock_guard lk(lock_);
     if (open_) return false;  // one directory per cache: loaded ShaderInfos keep their addresses
+    const auto subgroup_path = std::filesystem::path(dir) / "subgroup_size.txt";
+    std::error_code subgroup_error;
+    const bool has_subgroup = std::filesystem::exists(subgroup_path, subgroup_error);
+    std::string subgroup_text;
+    uint32_t subgroup_size = 0;
+    if (subgroup_error || (has_subgroup &&
+        (!read_file(subgroup_path.string(), subgroup_text) || !parse_shader_subgroup_size(subgroup_text, subgroup_size)))) {
+        NXLOG_E("nvn", "shader cache %s: unreadable or invalid subgroup_size.txt (expected 32 or 64)", dir.c_str());
+        return false;
+    }
+    const auto override_dir = nxrt::config_get_str("nvn", "shader_override", "");
+    if (subgroup_size && !override_dir.empty()) {
+        NXLOG_E("nvn", "shader cache %s: shader_override cannot replace explicitly specialized shader words", dir.c_str());
+        return false;
+    }
     std::string text;
     if (!read_file(dir + "/results.tsv", text)) {
         NXLOG_W("nvn", "shader cache %s: no readable results.tsv", dir.c_str());
@@ -1179,7 +1345,8 @@ bool ShaderCache::open(const std::string& dir) {
     }
     resources_col_ = resources_col;
     dir_ = dir;
-    override_dir_ = nxrt::config_get_str("nvn", "shader_override", "");
+    subgroup_size_ = subgroup_size;
+    override_dir_ = override_dir;
     open_ = true;
     NXLOG_I("nvn", "shader cache %s: %zu records", dir.c_str(), lines_.size());
     if (!override_dir_.empty()) NXLOG_I("nvn", "shader override: .spv files in %s replace the cache's", override_dir_.c_str());
@@ -1211,7 +1378,7 @@ void ShaderCache::start_preload() {
             static_cast<long long>(threads));
     pre_start_ms_ = now_ms();
     pre_live_.store(static_cast<int>(threads));
-    if (pack_file_ && !pack_.empty()) pack_prefetch_thread_ = std::thread([this] { pack_prefetch(); });
+    if (pack_is_open(pack_file_) && !pack_.empty()) pack_prefetch_thread_ = std::thread([this] { pack_prefetch(); });
     if (pack_enabled()) {
         size_t missing = 0;
         for (const std::string& h : pre_list_)
@@ -1326,7 +1493,11 @@ ShaderCache::~ShaderCache() {
         if (t.joinable()) t.join();
     if (pack_prefetch_thread_.joinable()) pack_prefetch_thread_.join();
     if (pack_build_thread_.joinable()) pack_build_thread_.join();
+#ifdef _WIN32
     if (pack_file_) CloseHandle(static_cast<HANDLE>(pack_file_));
+#else
+    if (pack_file_ >= 0) ::close(pack_file_);
+#endif
     if (!order_pending_.empty() && !order_path_.empty()) {
         std::ofstream f(order_path_, std::ios::binary | std::ios::app);
         if (f) f << order_pending_;
@@ -1538,13 +1709,37 @@ bool ShaderCache::is_open() const {
 
 const std::string& ShaderCache::dir() const { return dir_; }
 
+uint32_t ShaderCache::subgroup_size() const {
+    std::lock_guard lk(lock_);
+    return subgroup_size_;
+}
+
 // The folder of the running executable, or "" when it cannot be read.
+#ifndef __ANDROID__
 static std::string exe_folder() {
+#ifdef _WIN32
     char buf[MAX_PATH];
     const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return {};
     return std::filesystem::path(buf).parent_path().string();
+#elif defined(__linux__)
+    std::vector<char> buf(256);
+    while (buf.size() <= (1u << 20)) {
+        const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return {};
+        }
+        if (static_cast<size_t>(n) < buf.size())
+            return std::filesystem::path(std::string(buf.data(), static_cast<size_t>(n))).parent_path().string();
+        buf.resize(buf.size() * 2);
+    }
+    return {};
+#else
+    return {};  // No portable POSIX executable-path API; the explicit path and working-directory fallback still work.
+#endif
 }
+#endif
 
 namespace {
 // Gauges (nxrt/gauge.h) for the process cache. Declared after the cache in shader_cache(), so it is destroyed before the cache.
@@ -1570,6 +1765,7 @@ ShaderCache& shader_cache() {
             cache.open(configured);  // logs its own failure
             return;
         }
+#ifndef __ANDROID__
         // The working directory first, then the folder of the executable.
         std::vector<std::string> candidates = {"./shader_cache/spirv"};
         if (std::string exe = exe_folder(); !exe.empty()) candidates.push_back(exe + "/shader_cache/spirv");
@@ -1578,6 +1774,7 @@ ShaderCache& shader_cache() {
             if (!std::filesystem::exists(dir + "/results.tsv", ec)) continue;
             if (cache.open(dir)) return;
         }
+#endif  // Android has no implicit cache directory: /proc/self/exe names app_process.
         NXLOG_W("nvn", "no shader cache: set [nvn] shader_cache (NXRT_NVN_SHADER_CACHE) to a folder with results.tsv");
     });
     return cache;

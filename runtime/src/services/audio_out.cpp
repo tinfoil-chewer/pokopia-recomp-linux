@@ -11,8 +11,9 @@
 // played it, less [audio] out_latency_ms (default 30): the guest refills that much early, so the sink always holds the guest's queue
 // plus that margin and never starves between two guest buffers (XAudio2 pulls 10 ms at a time). A sink without a device clock (null),
 // a sink that was reopened under the stream, or a device that has not moved for 200 ms falls back to the host clock on an absolute
-// timeline (buffer k ends at the first buffer's start plus the frames before it). Capture (audin) is silent: each appended buffer is
-// zeroed when it starts and released at real time.
+// timeline (buffer k ends at the first buffer's start plus the frames before it). On Windows capture (audin) is silent: each appended
+// buffer is zeroed when it starts and released at real time. POSIX capture enumeration is empty and capture opens are rejected;
+// POSIX playback follows the backend clock without early release or the Windows stall fallback.
 // The previous design released each buffer frames / rate after the moment its pacing thread woke up for it and only then wrote the
 // next one to the sink: every late wake-up (15.6 ms without a 1 ms timer) stretched the stream, and the sink held one buffer at a
 // time, so the device ran dry between buffers.
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -112,6 +114,7 @@ struct HostSink {
     bool open_ok = false;
     uint64_t written = 0;   // frames the sink accepted since it was opened: the sink's write position
     uint64_t gen = 0;       // bumped on every (re)open, so a stream knows its positions belong to another opening
+    uint64_t sink_epoch = 0;
 };
 HostSink& host() {
     static HostSink h;
@@ -122,20 +125,31 @@ HostSink& host() {
 bool open_host_locked(uint32_t rate, uint32_t channels) {
     HostSink& h = host();
     auto cur = nxrt::audio::sink();
-    if (cur == h.sink && rate == h.rate && channels == h.channels) return h.open_ok;
+    if (cur == h.sink && rate == h.rate && channels == h.channels) {
+        if (h.sink_epoch != cur->generation() || !h.open_ok || !cur->available()) {
+            h.open_ok = cur->open(rate, channels);
+            h.sink_epoch = cur->generation();
+            h.written = 0;
+            ++h.gen;
+        }
+        return h.open_ok && cur->available();
+    }
     h.sink = cur;
     h.rate = rate;
     h.channels = channels;
     h.open_ok = cur->open(rate, channels);
+    h.sink_epoch = cur->generation();
     h.written = 0;
     h.gen++;
     if (h.open_ok) NXLOG_I("audout", "host sink %s open at %u Hz, %u channels", cur->name(), rate, channels);
-    else NXLOG_W("audout", "host sink %s would not open at %u Hz, %u channels: playing without sound", cur->name(), rate, channels);
+    else NXLOG_W("audout", "host sink %s would not open at %u Hz, %u channels", cur->name(), rate, channels);
     return h.open_ok;
 }
 
 // Where a buffer ended up in the sink: its end in the sink's write position, and the opening that position belongs to.
 struct HostMark {
+    uint32_t accepted = 0;
+    uint64_t sink_epoch = 0;
     bool device = false;   // the sink has a device clock, so the mark can be compared with host_played()
     uint64_t gen = 0;
     uint64_t end = 0;
@@ -146,8 +160,10 @@ HostMark play_host(uint32_t rate, uint32_t channels, const int16_t* pcm, uint32_
     HostMark m;
     if (!open_host_locked(rate, channels)) return m;
     HostSink& h = host();
-    h.written += h.sink->write(pcm, frames);
+    m.accepted = h.sink->write(pcm, frames);
+    h.written += m.accepted;
     m.device = h.sink->has_device_clock();
+    m.sink_epoch = h.sink_epoch;
     m.gen = h.gen;
     m.end = h.written;
     return m;
@@ -157,7 +173,7 @@ HostMark play_host(uint32_t rate, uint32_t channels, const int16_t* pcm, uint32_
 bool host_played(uint64_t gen, uint64_t* pos) {
     std::lock_guard<std::mutex> lk(host().mu);
     HostSink& h = host();
-    if (!h.open_ok || !h.sink || h.gen != gen || h.sink != nxrt::audio::sink() || !h.sink->has_device_clock()) return false;
+    if (!h.open_ok || !h.sink || !h.sink->available() || h.gen != gen || h.sink != nxrt::audio::sink() || !h.sink->has_device_clock()) return false;
     const uint64_t q = h.sink->queued_frames();
     *pos = h.written > q ? h.written - q : 0;
     return true;
@@ -186,6 +202,7 @@ struct Entry {
     uint64_t samples = 0;
     uint64_t bytes = 0;
     uint32_t frames = 0;
+    uint32_t submitted_count = 0;
     bool submitted = false;   // written to the sink (out) or zeroed (in)
     HostMark mark;            // where it ended in the sink (out)
     uint64_t stream_end = 0;  // the stream's frame count at the end of this buffer (the host-clock timeline)
@@ -274,7 +291,15 @@ uint32_t Stream::start() {
     if (started_) return kResOperationFailed;
     if (dir_ == Dir::Out) {
         std::lock_guard<std::mutex> hl(host().mu);
+#ifndef _WIN32
+        if (!nxrt::audio::claim_output(this)) return kResOperationFailed;
+        if (!open_host_locked(rate_, channels_)) {
+            nxrt::audio::release_output(this);
+            return kResOperationFailed;
+        }
+#else
         open_host_locked(rate_, channels_);
+#endif
     }
     started_ = true;
     th_ = std::thread([this] { pace(); });
@@ -308,6 +333,9 @@ void Stream::halt() {
     }
     cv_.notify_all();
     if (th_.joinable()) th_.join();
+#ifndef _WIN32
+    nxrt::audio::release_output(this);
+#endif
 }
 
 bool Stream::flush() {
@@ -318,6 +346,12 @@ bool Stream::flush() {
 }
 
 uint32_t Stream::append(uint64_t tag, const Desc& d) {
+#ifndef _WIN32
+    if (d.offset > d.capacity || d.size > d.capacity - d.offset ||
+        d.buffer > UINT64_MAX - d.offset || d.size % (channels_ * sizeof(int16_t)) != 0 ||
+        d.size / (channels_ * sizeof(int16_t)) > UINT32_MAX ||
+        (d.size && !guest_readable(d.buffer + d.offset, d.size))) return kResOperationFailed;
+#endif
     Entry e;
     e.tag = tag;
     e.bytes = d.size;
@@ -404,12 +438,20 @@ HostMark Stream::play(const Entry& e) {
     if (e.frames == 0) return {};
     const uint64_t n = static_cast<uint64_t>(e.frames) * channels_ * 2u;
     const bool readable = e.samples != 0 && nxrt::mem::is_mapped(e.samples, n);
+#ifndef _WIN32
+    if (!readable) return {};
+#endif
     if (dir_ == Dir::In) {
         if (readable) std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(e.samples)), 0, static_cast<size_t>(n));
         return {};
     }
     std::vector<int16_t> pcm(static_cast<size_t>(e.frames) * channels_, 0);   // silence when the samples cannot be read
     if (readable) std::memcpy(pcm.data(), reinterpret_cast<const void*>(static_cast<uintptr_t>(e.samples)), static_cast<size_t>(n));
+#ifndef _WIN32
+    const float gain = volume();
+    if (gain != 1.0f)
+        for (int16_t& sample : pcm) sample = static_cast<int16_t>(static_cast<float>(sample) * gain);
+#endif
     return play_host(rate_, channels_, pcm.data(), e.frames);
 }
 
@@ -420,7 +462,11 @@ HostMark Stream::play(const Entry& e) {
 void Stream::pace() {
     nxrt::audren::BoostAudioThread();
     nxrt::audren::TimerResolutionScope::Acquire();
+#ifdef _WIN32
     const uint64_t margin = dir_ == Dir::Out ? static_cast<uint64_t>(rate_) * out_latency_ms() / 1000u : 0;
+#else
+    constexpr uint64_t margin = 0; // release tags only after the backend consumed their PCM
+#endif
     constexpr auto kStall = std::chrono::milliseconds(200);   // a device position that has not moved this long is not trusted
 
     std::unique_lock<std::mutex> lk(mu_);
@@ -432,6 +478,35 @@ void Stream::pace() {
     bool idle = true;                // nothing submitted and unreleased: the clocks restart with the next buffer
 
     while (started_) {
+        if (!nxrt::audio::host_active()
+#ifndef _WIN32
+            || !nxrt::audio::sink()->available()
+#endif
+        ) {
+            clock_at = Clock::now();
+            dev_moved = clock_at;
+            cv_.wait_for(lk, std::chrono::milliseconds(5));
+            continue;
+        }
+#ifndef _WIN32
+        // A recovered device has a fresh clock and lost its pending PCM. Replay
+        // unreleased guest buffers rather than claiming the lost samples played.
+        const auto current_sink = nxrt::audio::sink();
+        const uint64_t sink_epoch = current_sink->generation();
+        bool replaced = false;
+        for (const Entry& e : queue_) {
+            if (e.submitted_count && e.mark.sink_epoch != sink_epoch) replaced = true;
+        }
+        if (replaced) {
+            for (Entry& e : queue_) {
+                e.submitted = false;
+                e.submitted_count = 0;
+                e.mark = {};
+            }
+            submitted_frames_ = played_;
+            idle = true;
+        }
+#endif
         if (queue_.empty()) {
             idle = true;
             cv_.wait(lk, [this] { return !started_ || !queue_.empty(); });
@@ -450,7 +525,11 @@ void Stream::pace() {
                 dev_moved = clock_at;
                 idle = false;
             }
-            const Entry copy = queue_[i];
+            Entry copy = queue_[i];
+#ifndef _WIN32
+            copy.samples += static_cast<uint64_t>(copy.submitted_count) * channels_ * sizeof(int16_t);
+            copy.frames = std::min(copy.frames - copy.submitted_count, rate_ / 200u);
+#endif
             lk.unlock();
             const HostMark m = play(copy);
             lk.lock();
@@ -459,10 +538,20 @@ void Stream::pace() {
                 break;
             }
             Entry& e = queue_[i];
+#ifndef _WIN32
+            const uint32_t accepted = dir_ == Dir::In ? copy.frames : m.accepted;
+            e.submitted_count += accepted;
+            e.submitted = e.submitted_count == e.frames;
+            e.mark = m;
+            submitted_frames_ += accepted;
+            e.stream_end = submitted_frames_;
+            if (!e.submitted) break; // retry the remaining PCM before submitting any later buffer
+#else
             e.submitted = true;
             e.mark = m;
             submitted_frames_ += e.frames;
             e.stream_end = submitted_frames_;
+#endif
             if (!logged_first_ && dir_ == Dir::Out && e.frames) {
                 logged_first_ = true;
                 NXLOG_I("audout", "first buffer: %u frames (%.1f ms); release margin %u ms", e.frames, e.frames * 1000.0 / rate_,
@@ -499,8 +588,11 @@ void Stream::pace() {
                     } else if (now - dev_moved < kStall) {
                         break;   // the device is playing toward it
                     }
+#ifndef _WIN32
+                    if (!done) break; // never invent completion from a stalled/disconnected device
+#endif
                 }
-                // Not ok (the sink was replaced or reopened) or a stalled device: the host clock decides.
+                // Windows retains its legacy host-clock fallback for a stalled device.
             }
             const Entry& h2 = queue_.front();
             if (!done && clock_pos + 0.5 < static_cast<double>(h2.stream_end)) break;
@@ -517,7 +609,11 @@ void Stream::pace() {
         cv_.wait_for(lk, std::chrono::milliseconds(1), [this, epoch] {
             if (!started_ || epoch_ != epoch) return true;
             for (const Entry& e : queue_)
+#ifdef _WIN32
                 if (!e.submitted) return true;
+#else
+                (void)e;
+#endif
             return false;
         });
     }
@@ -601,6 +697,10 @@ std::shared_ptr<ipc::Service> make_out_stream(std::shared_ptr<Stream> st) {
         return 0;
     });
     svc->add_cmd(12, "SetAudioOutVolume", [s](ipc::Request& req, ipc::Response&) -> uint32_t {
+#ifndef _WIN32
+        const float gain = req.arg<float>(0);
+        if (req.in_size < sizeof(float) || !std::isfinite(gain) || gain < 0.0f || gain > 1.0f) return kResOperationFailed;
+#endif
         s->set_volume(req.arg<float>(0));
         return 0;
     });
@@ -660,6 +760,16 @@ uint32_t list_names(ipc::Request& req, ipc::Response& rsp, const char* name) {
     return 0;
 }
 
+uint32_t list_capture_devices(ipc::Request& req, ipc::Response& rsp) {
+#ifdef _WIN32
+    return list_names(req, rsp, kInName);
+#else
+    (void)req;
+    rsp.push<uint32_t>(0);
+    return 0;
+#endif
+}
+
 // OpenAudioOut: AudioOutParameter {u32 SampleRate, u16 ChannelCount, u16 reserved} at 0, the applet resource id at 8 (not used).
 // Returns AudioOutParameterInternal {rate, channels, sample format, state} and the IAudioOut object.
 uint32_t open_out(ipc::Request& req, ipc::Response& rsp) {
@@ -679,6 +789,11 @@ uint32_t open_out(ipc::Request& req, ipc::Response& rsp) {
 
 // OpenAudioIn: AudioInParameter, same layout as AudioOutParameter. Returns AudioInParameterInternal and the IAudioIn object.
 uint32_t open_in(ipc::Request& req, ipc::Response& rsp) {
+#ifndef _WIN32
+    // No capture backend/permission path exists on POSIX/Android yet.
+    // Return NotImplemented instead of fabricating captured silence/events.
+    return res(153, 513);
+#endif
     const std::string want = read_name(req.in_buf(0));
     if (!want.empty() && want != kInName) return kResNotFound;
     const uint32_t rate = pick_rate(req.arg<uint32_t>(0));
@@ -704,11 +819,11 @@ std::shared_ptr<ipc::Service> make_audout() {
 
 std::shared_ptr<ipc::Service> make_audin() {
     return make_iface("audin:u", [](ipc::Service& s) {
-        s.add_cmd(0, "ListAudioIns", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t { return list_names(req, rsp, kInName); });
+        s.add_cmd(0, "ListAudioIns", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t { return list_capture_devices(req, rsp); });
         s.add_cmd(1, "OpenAudioIn", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t { return open_in(req, rsp); });
-        s.add_cmd(2, "ListAudioInsAuto", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t { return list_names(req, rsp, kInName); });
+        s.add_cmd(2, "ListAudioInsAuto", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t { return list_capture_devices(req, rsp); });
         s.add_cmd(3, "OpenAudioInAuto", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t { return open_in(req, rsp); });
-        s.add_cmd(4, "ListAudioInsAutoFiltered", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t { return list_names(req, rsp, kInName); });
+        s.add_cmd(4, "ListAudioInsAutoFiltered", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t { return list_capture_devices(req, rsp); });
     });
 }
 

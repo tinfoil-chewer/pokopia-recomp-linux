@@ -44,7 +44,8 @@ private:
 // ---- the sampler -----------------------------------------------------------------------------------------------------------
 // Started by the runtime when `[diag] soak_csv` (env NXRT_DIAG_SOAK_CSV) names a file; `[diag] soak_interval_s` (default 10) is the period.
 // Each line is a JSON object: t (seconds since start), frame, win_frames, ft_p50/ft_p99/ft_max (ms between presented frames in the window),
-// process figures (ws, private, peak_ws, pagefile, handles, threads, gdi, user, cpu_ms), then every gauge by name.
+// Windows process figures (ws, private, peak_ws, pagefile, handles, threads, gdi, user, cpu_ms), then every gauge by name.
+// POSIX records real frame times and gauges; unavailable Windows process figures are omitted and reported at startup.
 void soak_start();
 void soak_stop();
 // Called by diag_frame_tick(): records the time of a presented frame for the window statistics. Cheap (two relaxed stores).
@@ -63,7 +64,7 @@ void hitch_stop();
 
 // Phase timers of the hitch line: time spent in each phase is summed (any thread) and the slow frame's line shows how many ms of it fell
 // inside that frame, so a slow frame names where the time went: the render thread idle (waiting for the game) or busy (replay, GPU waits,
-// uploads, present), the game's threads waiting on the back end, and the write-fault handler. Cheap: two QueryPerformanceCounter reads and
+// uploads, present), the game's threads waiting on the back end, and the write-fault handler. Cheap: two monotonic clock reads and
 // one relaxed add per timed scope. Phases nested in another (the replay's parts) are shown inside it.
 enum HitchPhase : int {
     kHpRenderIdle,          // render thread: waiting for a job (nothing queued by the game)
@@ -87,7 +88,7 @@ enum HitchPhase : int {
     kHpGameWait,            //   of it: waits (SleepThread, WaitSynchronization, ArbitrateLock, WaitProcessWideKeyAtomic, WaitForAddress)
     kHpCount
 };
-uint64_t hitch_ticks();                                  // QueryPerformanceCounter
+uint64_t hitch_ticks();                                  // platform monotonic ticks
 void hitch_phase_add(int phase, uint64_t ticks);
 struct HitchTimer {
     int phase;

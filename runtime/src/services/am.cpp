@@ -8,7 +8,9 @@
 // Adapted from Ryujinx src/Ryujinx.HLE/HOS/Services/Am (MIT): the result codes, the LaunchParameterKind values, the preselected user
 // layout (AppletAE/Storage/StorageHelper.cs MakeLaunchParams) and the GamePlay recording command id.
 // Adapted from SuperMarioWonderRecomp runtime/src/svc_am.cpp (MIT): the window controller's applet resource user id.
+#include <algorithm>
 #include <atomic>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,16 +18,24 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/kernel.h"
+#include "nxrt/lifecycle.h"
+#include "nxrt/nxmodule.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/services_api.h"
+#ifndef _WIN32
+#include "nxrt/process_exit.h"
+#endif
 #include "services_internal.h"
 
 namespace nxrt::services {
+
+class SaveNamespace;   // opt-in POSIX account save namespace (services.h); never set on Windows
 
 namespace {
 
@@ -38,6 +48,10 @@ using ServicePtr = std::shared_ptr<Service>;
 
 // nn::am::AppletMessage values the queue carries (Ryujinx AppletAE/AllSystemAppletProxiesService/.../AppletMessage.cs).
 constexpr uint32_t kMsgFocusStateChanged = 15;
+#ifndef _WIN32
+constexpr uint32_t kMsgResume = 16;
+constexpr uint32_t kMsgGraphicsScaleChanged = 300;
+#endif
 constexpr uint32_t kMsgOperationModeChanged = 30;
 constexpr uint32_t kMsgPerformanceModeChanged = 31;
 constexpr uint32_t kMsgStartupLogoDisappeared = 95;
@@ -75,15 +89,40 @@ struct AmState {
     ServiceEvent msg_event{false};                     // signalled while msgs is not empty
     ServiceEvent sleep_lock_event{false};
     ServiceEvent launchable_event{true};               // a library applet can always be launched
-    ServiceEvent tick_event{true};                     // accumulated suspended tick changed
+#ifdef _WIN32
+    ServiceEvent tick_event{true};
+#else
+    ServiceEvent tick_event{false};
+#endif
     ServiceEvent never_event{false};                   // the events that never fire
     bool docked = true;
     uint8_t focus = kFocusInFocus;
+#ifndef _WIN32
+    bool host_focus_known = false;
+    bool foreground_rights = false;
+    bool host_resumed = false, surface_available = false;
+    bool focus_policy_set = false, suspend_home_sleep = true, always_suspend = false;
+    std::array<uint8_t, 3> focus_flags{0, 0, 1};
+    bool suspending = false;
+    uint64_t tick_base_ns = 0;
+    std::optional<uint32_t> terminate_result;
+    bool restart_message_enabled = false;
+    bool startup_logo_notify = false, running = false;
+    uint32_t cpu_boost_mode = 0;
+    std::optional<uint32_t> performance_mode;
+    std::array<uint32_t, 2> performance_config{0x00020003, 0x00020004};
+    bool cpu_overclock_enabled = false;
+    ServiceEvent resolution_event{false};
+    ServiceEvent operation_mode_refresh_event{false};
+    uint32_t graphics_scale = 10;
+    bool graphics_scale_notify = false;
+#endif
     bool operation_notify = false;                     // SetOperationModeChangedNotification
     bool performance_notify = false;                   // SetPerformanceModeChangedNotification
     bool vr_mode = false;
     bool vr_mode_3d = false;
     bool auto_sleep_disabled = false;
+    bool request_library_applet_exit_at_next_program = false;
     uint32_t idle_extension = 0;
     uint64_t next_layer = 1;
     bool preselected_popped = false;
@@ -103,6 +142,13 @@ std::mutex& mu() {
 // AppletStateMgr queues exactly that; the operation and performance mode messages come only when the mode changes).
 AmState fresh_state() {
     AmState s;
+#ifndef _WIN32
+    s.focus = kFocusOutOfFocus;
+    s.tick_base_ns = lifecycle::suspended_ns();
+    const auto scale = nxrt::config_get_int("am", "graphics_scale", 10);
+    s.graphics_scale = scale == 10 || scale == 20 || scale == 30 ? static_cast<uint32_t>(scale) : 0;
+    if (!s.graphics_scale) NXLOG_E("am", "graphics_scale must be 10, 20 or 30; parameter queries will fail");
+#endif
     s.docked = profile().docked;
     s.msgs.push_back(kMsgFocusStateChanged);
     s.msg_event.signal();
@@ -120,15 +166,106 @@ void queue_message(uint32_t msg) {
     st().msg_event.signal();
 }
 
+#ifndef _WIN32
+struct GpuErrorProviderState {
+    std::mutex mutex;
+    amctl::GpuErrorEventProvider provider;
+};
+GpuErrorProviderState& gpu_error_provider() {
+    static GpuErrorProviderState state;
+    return state;
+}
+uint32_t copy_gpu_error_event(Response& rsp) {
+    amctl::GpuErrorEventProvider provider;
+    {
+        std::lock_guard lock(gpu_error_provider().mutex);
+        provider = gpu_error_provider().provider;
+    }
+    if (!provider) {
+        NXLOG_W("am", "GetGpuErrorDetectedSystemEvent: no guest GPU-error producer");
+        return kernel::kNotImplemented;
+    }
+    uint32_t handle = 0;
+    const auto result = provider(&handle);
+    if (result) {
+        NXLOG_W("am", "GetGpuErrorDetectedSystemEvent: producer failed (0x%x)", result);
+        return result;
+    }
+    const auto event = kernel::handle_as<kernel::KEvent>(handle);
+    if (!event || !event->state || event->writable) {
+        if (handle) kernel::handle_close(handle);
+        NXLOG_E("am", "GetGpuErrorDetectedSystemEvent: provider returned no readable event");
+        return kernel::kInvalidState;
+    }
+    rsp.out_copy.push_back(handle);
+    return 0;
+}
+uint32_t performance_mode_locked() { return st().performance_mode.value_or(st().docked ? 1u : 0u); }
+uint32_t performance_config_locked(uint32_t mode) {
+    if (st().cpu_boost_mode == 1) return mode ? 0x92220009 : 0x9222000a;
+    if (st().cpu_boost_mode == 2) return mode ? 0x9222000b : 0x9222000c;
+    return st().performance_config[mode];
+}
+uint32_t current_config_locked() { return performance_config_locked(performance_mode_locked()); }
+void performance_changed_locked(uint32_t old_mode) {
+    if (old_mode != performance_mode_locked() && st().performance_notify)
+        queue_message(kMsgPerformanceModeChanged);
+}
+void update_suspend_locked() {
+    auto& s = st();
+    const bool wanted = s.host_focus_known && s.focus_policy_set &&
+        ((s.suspend_home_sleep && (!s.host_resumed || !s.surface_available)) ||
+         (s.always_suspend && s.focus != kFocusInFocus));
+    if (s.suspending && !wanted) {
+        if (s.restart_message_enabled) queue_message(kMsgResume);
+        s.tick_event.signal();
+    }
+    s.suspending = wanted;
+    lifecycle::set_suspended(wanted);
+}
+
+bool policy_ready_locked() {
+    if (st().host_focus_known && nxmodules_require_lifecycle()) return true;
+    NXLOG_W("am", "guest lifecycle not implemented for an embedding without host state and fully instrumented modules");
+    return false;
+}
+#endif
+
 // A command the console answers without doing anything (am.swipc marks it @stub): logged at Debug, with `zero_bytes` of zero output
 // so the reply has the layout the SDK reads.
 Handler ignored(const char* name, size_t zero_bytes = 0) {
     return [name, zero_bytes](Request&, Response& rsp) -> uint32_t {
+#ifdef _WIN32
         NXLOG_D("am", "%s: accepted, nothing done", name);
         rsp.out.insert(rsp.out.end(), zero_bytes, uint8_t{0});
         return 0;
+#else
+        (void)zero_bytes;
+        (void)rsp;
+        NXLOG_W("am", "%s: not implemented by the POSIX applet backend", name);
+        return kernel::kNotImplemented;
+#endif
     };
 }
+
+#ifndef _WIN32
+Handler capture_disabled_only(const char* name) {
+    return [name](Request& req, Response&) -> uint32_t {
+        if (req.in_size < 1) {
+            NXLOG_W("am", "%s: missing Boolean argument", name);
+            return kernel::kInvalidSize;
+        }
+        const auto enabled = req.arg<uint8_t>(0);
+        if (enabled > 1) {
+            NXLOG_W("am", "%s: invalid Boolean argument", name);
+            return kernel::kInvalidCombination;
+        }
+        if (!enabled) return 0;
+        NXLOG_W("am", "%s: enabling requires an unavailable capture/sharing producer", name);
+        return kernel::kNotImplemented;
+    };
+}
+#endif
 
 // Copy handles belong to the client (HIPC copies them, the guest closes its own afterwards): nothing to close here (debug note 122).
 void close_copies(const Request&) {}
@@ -173,16 +310,32 @@ ServicePtr make_accessor(std::shared_ptr<Bytes> data) {
         });
         s.add_cmd(10, "Write", [data](Request& req, Response&) -> uint32_t {
             const int64_t off = req.arg<int64_t>(0);
-            const ipc::Buffer b = req.in_buf(0);
+            const ipc::Buffer b = input_buffer_for_access(req, 0);
             if (!span_ok(data->size(), off, b.size)) return kInvalidOffset;
+#ifdef _WIN32
             buf_read(b, data->data() + off, b.size);
+#else
+            std::lock_guard lock(mu());
+            if (b.size && !mem::copy_from_guest(b.addr, data->data() + off, b.size)) {
+                NXLOG_W("am", "IStorageAccessor Write: input is not owned readable guest memory");
+                return kernel::kInvalidAddress;
+            }
+#endif
             return 0;
         });
         s.add_cmd(11, "Read", [data](Request& req, Response&) -> uint32_t {
             const int64_t off = req.arg<int64_t>(0);
-            const ipc::Buffer b = req.out_buf(0);
+            const ipc::Buffer b = output_buffer_for_access(req, 0);
             if (!span_ok(data->size(), off, b.size)) return kInvalidOffset;
+#ifdef _WIN32
             buf_write(b, data->data() + off, b.size);
+#else
+            std::lock_guard lock(mu());
+            if (b.size && !mem::copy_to_guest(b.addr, data->data() + off, b.size)) {
+                NXLOG_W("am", "IStorageAccessor Read: output is not owned writable guest memory");
+                return kernel::kInvalidAddress;
+            }
+#endif
             return 0;
         });
     });
@@ -322,7 +475,11 @@ ServicePtr make_common_state_getter() {
         });
         s.add_cmd(6, "GetPerformanceMode", [](Request&, Response& rsp) -> uint32_t {   // nn::oe::PerformanceMode: Handheld 0, Boost 1
             std::lock_guard<std::mutex> lk(mu());
+#ifdef _WIN32
             rsp.push<uint32_t>(st().docked ? 1u : 0u);
+#else
+            rsp.push<uint32_t>(performance_mode_locked());
+#endif
             return 0;
         });
         s.add_cmd(8, "GetBootMode", ignored("GetBootMode", 1));
@@ -389,7 +546,14 @@ ServicePtr make_common_state_getter() {
             return 0;
         });
         s.add_cmd(61, "GetDefaultDisplayResolutionChangeEvent", [](Request&, Response& rsp) -> uint32_t {
+#ifdef _WIN32
             rsp.out_copy.push_back(never_event().new_handle());
+#else
+            std::lock_guard guard(mu());
+            const auto handle = st().resolution_event.new_handle();
+            if (!handle) return kernel::kOutOfHandles;
+            rsp.out_copy.push_back(handle);
+#endif
             return 0;
         });
         s.add_cmd(62, "GetHdcpAuthenticationState", ignored("GetHdcpAuthenticationState", 4));
@@ -399,10 +563,45 @@ ServicePtr make_common_state_getter() {
         });
         s.add_cmd(66, "SetCpuBoostMode", ignored("SetCpuBoostMode"));
         s.add_cmd(67, "CancelCpuBoostMode", ignored("CancelCpuBoostMode"));
+#ifndef _WIN32
+        s.add_cmd(66, "SetCpuBoostMode", [](Request& req, Response&) -> uint32_t {
+            if (req.in_size < 4 || req.arg<uint32_t>(0) > 2) {
+                NXLOG_W("am", "SetCpuBoostMode: expected boost mode 0, 1 or 2");
+                return kernel::kInvalidCombination;
+            }
+            return amctl::set_cpu_boost_mode(req.arg<uint32_t>(0));
+        });
+        s.add_cmd(67, "CancelCpuBoostMode", [](Request&, Response&) { return amctl::set_cpu_boost_mode(0); });
+        s.add_cmd(90, "SetPerformanceConfigurationChangedNotification", [](Request& req, Response&) -> uint32_t {
+            if (req.in_size < 1 || req.arg<uint8_t>(0) > 1) return kernel::kInvalidCombination;
+            if (!req.arg<uint8_t>(0)) return 0;
+            NXLOG_W("am", "SetPerformanceConfigurationChangedNotification: delivery ABI not implemented by the POSIX backend");
+            return kernel::kNotImplemented;
+        });
+        s.add_cmd(91, "GetCurrentPerformanceConfiguration", [](Request&, Response& rsp) -> uint32_t {
+            std::lock_guard guard(mu());
+            rsp.push<uint32_t>(current_config_locked());
+            return 0;
+        });
+        s.add_cmd(10, "RequestToAcquireSleepLock", ignored("RequestToAcquireSleepLock: no host sleep-lock provider"));
+        s.add_cmd(13, "GetAcquiredSleepLockEvent", ignored("GetAcquiredSleepLockEvent: no host sleep-lock provider"));
+        s.add_cmd(30, "GetHomeButtonReaderLockAccessor", ignored("GetHomeButtonReaderLockAccessor: no host button arbitration"));
+        s.add_cmd(31, "GetReaderLockAccessorEx", ignored("GetReaderLockAccessorEx: no host button arbitration"));
+        s.add_cmd(32, "GetWriterLockAccessorEx", ignored("GetWriterLockAccessorEx: no host button arbitration"));
+        s.add_cmd(51, "SetVrModeEnabled", ignored("SetVrModeEnabled: no VR provider"));
+        s.add_cmd(53, "BeginVrModeEx", ignored("BeginVrModeEx: no VR provider"));
+        s.add_cmd(54, "EndVrModeEx", ignored("EndVrModeEx: no VR provider"));
+        s.add_cmd(63, "GetHdcpAuthenticationStateChangeEvent", ignored("GetHdcpAuthenticationStateChangeEvent: no HDCP provider"));
+        s.add_cmd(110, "OpenMyGpuErrorHandler", ignored("OpenMyGpuErrorHandler: no guest GPU-error protocol"));
+#endif
         s.add_cmd(68, "GetBuiltInDisplayType", ignored("GetBuiltInDisplayType", 4));
         // 21.0.0+: the start-up logo is gone at once (there is none here), so the message is queued when it is asked for.
         s.add_cmd(130, "EnableStartupLogoDisappearedMessage", [](Request&, Response&) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
+#ifndef _WIN32
+            if (st().startup_logo_notify) return 0;
+            st().startup_logo_notify = true;
+#endif
             queue_message(kMsgStartupLogoDisappeared);
             return 0;
         });
@@ -410,8 +609,11 @@ ServicePtr make_common_state_getter() {
             rsp.push<uint32_t>(1);   // Global, as ScarletNX answers
             return 0;
         });
-        s.add_cmd(900, "SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled",
-                  ignored("SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled"));
+        s.add_cmd(900, "SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled", [](Request&, Response&) -> uint32_t {
+            std::lock_guard<std::mutex> lk(mu());
+            st().request_library_applet_exit_at_next_program = true;
+            return 0;
+        });
         s.add_cmd(1000, "BeginVrMode3d", [](Request&, Response&) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
             st().vr_mode_3d = true;
@@ -427,30 +629,56 @@ ServicePtr make_common_state_getter() {
             rsp.push<uint8_t>(st().vr_mode_3d ? 1 : 0);
             return 0;
         });
+#ifndef _WIN32
+        s.add_cmd(1000, "BeginVrMode3d", ignored("BeginVrMode3d: no VR provider"));
+        s.add_cmd(1001, "EndVrMode3d", ignored("EndVrMode3d: no VR provider"));
+#endif
     });
 }
 
 // ISelfController: exit, the notification flags (real state), the display layers, the idle and sleep settings.
 ServicePtr make_self_controller() {
     return make_iface("ISelfController", [](Service& s) {
-        // Switch 2 ([S2], switchbrew): 2000 GetGraphicsSupervisor hands out a TIPC session (a move handle, also from a domain);
-        // 2100-2402 switch recording / sharing / copyright layers and audio sharing on or off, which a PC run has nothing to do for.
+        // The actual SDK consumes a copy handle here. The legacy Windows path is
+        // unchanged; POSIX must not advertise a graphics backend through a stub.
         s.add_cmd(2000, "GetGraphicsSupervisor", [](Request&, Response& rsp) -> uint32_t {
+#ifdef _WIN32
             const uint32_t h = create_session_handle(std::make_shared<ipc::StubService>("GraphicsSupervisor"));
             if (!h) return kernel::kStubService;
             rsp.out_move.push_back(h);
             return 0;
+#else
+            (void)rsp;
+            NXLOG_W("am", "GetGraphicsSupervisor unavailable in POSIX: no real graphics backend");
+            return kernel::kNotImplemented;
+#endif
         });
+#ifdef _WIN32
         for (uint32_t id : {2100u, 2200u, 2300u, 2400u, 2401u, 2402u})
             s.add_cmd(id, "SetLayerOrAudioSharingEnabled (S2)", [](Request&, Response&) -> uint32_t { return 0; });
-        // Exit: the application asks to end. The run is ended by the graphics shell (src/gfx), which this library does not link, so
-        // here the request is logged and answered with success only.
+#else
+        const std::pair<uint32_t, const char*> capture_controls[] = {
+            {2100, "SetRecordingLayerEnabled"},
+            {2200, "SetSharingLayerEnabled"},
+            {2300, "SetCopyrightLayerEnabled"},
+            {2400, "SetRtcScreenSharingAudioEnabled"},
+            {2401, "SetStreamPlayMirroringAudioEnabled"},
+        };
+        for (const auto& [id, name] : capture_controls) s.add_cmd(id, name, capture_disabled_only(name));
+        s.add_cmd(2402, "UnknownSelfController2402", ignored("ISelfController Cmd2402: semantics unproven"));
+#endif
+#ifdef _WIN32
         s.add_cmd(0, "Exit", [](Request&, Response&) -> uint32_t {
             NXLOG_W("am", "Exit requested by the application: nothing ends the run here (the shell is not linked into the services)");
             return 0;
         });
         s.add_cmd(1, "LockExit", ignored("LockExit"));
         s.add_cmd(2, "UnlockExit", ignored("UnlockExit"));
+#else
+        s.add_cmd(0, "Exit", [](Request&, Response&) { return process_exit::exit_guest(); });
+        s.add_cmd(1, "LockExit", [](Request&, Response&) { return process_exit::lock(); });
+        s.add_cmd(2, "UnlockExit", [](Request&, Response&) { return process_exit::unlock(); });
+#endif
         s.add_cmd(3, "EnterFatalSection", ignored("EnterFatalSection"));
         s.add_cmd(4, "LeaveFatalSection", ignored("LeaveFatalSection"));
         s.add_cmd(9, "GetLibraryAppletLaunchableEvent", [](Request&, Response& rsp) -> uint32_t {
@@ -458,19 +686,56 @@ ServicePtr make_self_controller() {
             return 0;
         });
         s.add_cmd(10, "SetScreenShotPermission", ignored("SetScreenShotPermission"));
+#ifndef _WIN32
+        s.add_cmd(10, "SetScreenShotPermission", [](Request& req, Response&) -> uint32_t {
+            if (req.in_size < 4 || req.arg<uint32_t>(0) > 2) return kernel::kInvalidCombination;
+            if (req.arg<uint32_t>(0) == 2) return 0; // Capture is already disabled, including initial capability queries.
+            NXLOG_W("am", "SetScreenShotPermission: capture enabling not implemented by the POSIX backend");
+            return kernel::kNotImplemented;
+        });
+#endif
         s.add_cmd(11, "SetOperationModeChangedNotification", [](Request& req, Response&) -> uint32_t {
+#ifndef _WIN32
+            if (req.in_size < 1 || req.arg<uint8_t>(0) > 1) return kernel::kInvalidCombination;
+#endif
             std::lock_guard<std::mutex> lk(mu());
             st().operation_notify = req.arg<uint8_t>(0) != 0;
             return 0;
         });
         s.add_cmd(12, "SetPerformanceModeChangedNotification", [](Request& req, Response&) -> uint32_t {
+#ifndef _WIN32
+            if (req.in_size < 1 || req.arg<uint8_t>(0) > 1) return kernel::kInvalidCombination;
+#endif
             std::lock_guard<std::mutex> lk(mu());
             st().performance_notify = req.arg<uint8_t>(0) != 0;
             return 0;
         });
+#ifdef _WIN32
         s.add_cmd(13, "SetFocusHandlingMode", ignored("SetFocusHandlingMode"));
+#else
+        s.add_cmd(13, "SetFocusHandlingMode", [](Request& req, Response&) -> uint32_t {
+            if (req.in_size < 3) return kernel::kInvalidSize;
+            return amctl::set_focus_handling_mode(req.arg<uint8_t>(0), req.arg<uint8_t>(1), req.arg<uint8_t>(2));
+        });
+#endif
+#ifdef _WIN32
         s.add_cmd(14, "SetRestartMessageEnabled", ignored("SetRestartMessageEnabled"));
+#else
+        s.add_cmd(14, "SetRestartMessageEnabled", [](Request& req, Response&) -> uint32_t {
+            if (req.in_size < 1 || req.arg<uint8_t>(0) > 1) return kernel::kInvalidCombination;
+            std::lock_guard lock(mu());
+            st().restart_message_enabled = req.arg<uint8_t>(0) != 0;
+            return 0;
+        });
+#endif
+#ifdef _WIN32
         s.add_cmd(16, "SetOutOfFocusSuspendingEnabled", ignored("SetOutOfFocusSuspendingEnabled"));
+#else
+        s.add_cmd(16, "SetOutOfFocusSuspendingEnabled", [](Request& req, Response&) -> uint32_t {
+            if (req.in_size < 1 || req.arg<uint8_t>(0) > 1) return kernel::kInvalidCombination;
+            return amctl::set_out_of_focus_suspending(req.arg<uint8_t>(0) != 0);
+        });
+#endif
         s.add_cmd(40, "CreateManagedDisplayLayer", [](Request&, Response& rsp) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
             rsp.push<uint64_t>(st().next_layer++);
@@ -484,6 +749,13 @@ ServicePtr make_self_controller() {
             return 0;
         });
         s.add_cmd(62, "SetIdleTimeDetectionExtension", [](Request& req, Response&) -> uint32_t {
+#ifndef _WIN32
+            if (req.in_size < 4 || req.arg<uint32_t>(0) > 2) return kernel::kInvalidCombination;
+            if (req.arg<uint32_t>(0) != 0) {
+                NXLOG_W("am", "SetIdleTimeDetectionExtension: host idle control not implemented by the POSIX backend");
+                return kernel::kNotImplemented;
+            }
+#endif
             std::lock_guard<std::mutex> lk(mu());
             st().idle_extension = req.arg<uint32_t>(0);
             return 0;
@@ -494,6 +766,13 @@ ServicePtr make_self_controller() {
             return 0;
         });
         s.add_cmd(68, "SetAutoSleepDisabled", [](Request& req, Response&) -> uint32_t {
+#ifndef _WIN32
+            if (req.in_size < 1 || req.arg<uint8_t>(0) > 1) return kernel::kInvalidCombination;
+            if (req.arg<uint8_t>(0)) {
+                NXLOG_W("am", "SetAutoSleepDisabled: host sleep control not implemented by the POSIX backend");
+                return kernel::kNotImplemented;
+            }
+#endif
             std::lock_guard<std::mutex> lk(mu());
             st().auto_sleep_disabled = req.arg<uint8_t>(0) != 0;
             return 0;
@@ -503,7 +782,17 @@ ServicePtr make_self_controller() {
             rsp.push<uint8_t>(st().auto_sleep_disabled ? 1 : 0);
             return 0;
         });
+#ifdef _WIN32
         s.add_cmd(90, "GetAccumulatedSuspendedTickValue", ignored("GetAccumulatedSuspendedTickValue", 8));
+#else
+        s.add_cmd(90, "GetAccumulatedSuspendedTickValue", [](Request&, Response& rsp) -> uint32_t {
+            std::lock_guard<std::mutex> lk(mu());
+            const uint64_t ns = lifecycle::suspended_ns() - st().tick_base_ns, hz = kernel::tick_hz();
+            rsp.push<uint64_t>((ns / 1000000000ull) * hz + (ns % 1000000000ull) * hz / 1000000000ull);
+            st().tick_event.clear();
+            return 0;
+        });
+#endif
         s.add_cmd(91, "GetAccumulatedSuspendedTickChangedEvent", [](Request&, Response& rsp) -> uint32_t {
             rsp.out_copy.push_back(st().tick_event.new_handle());
             return 0;
@@ -511,6 +800,17 @@ ServicePtr make_self_controller() {
         s.add_cmd(100, "SetAlbumImageTakenNotificationEnabled", ignored("SetAlbumImageTakenNotificationEnabled"));
         s.add_cmd(110, "SetApplicationAlbumUserData", ignored("SetApplicationAlbumUserData"));
         s.add_cmd(120, "SaveCurrentScreenshot", ignored("SaveCurrentScreenshot"));
+#ifndef _WIN32
+        s.add_cmd(40, "CreateManagedDisplayLayer", ignored("CreateManagedDisplayLayer: no console VI layer provider"));
+        s.add_cmd(44, "CreateManagedDisplaySeparableLayer", ignored("CreateManagedDisplaySeparableLayer: no console VI layer provider"));
+        s.add_cmd(1000, "Cmd1000", ignored("ISelfController Cmd1000: unknown wire semantics"));
+        s.add_cmd(100, "SetAlbumImageTakenNotificationEnabled", [](Request& req, Response&) -> uint32_t {
+            if (req.in_size < 1 || req.arg<uint8_t>(0) > 1) return kernel::kInvalidCombination;
+            if (!req.arg<uint8_t>(0)) return 0;
+            NXLOG_W("am", "SetAlbumImageTakenNotificationEnabled: no POSIX album producer");
+            return kernel::kNotImplemented;
+        });
+#endif
     });
 }
 
@@ -521,7 +821,23 @@ ServicePtr make_window_controller() {
             rsp.push<uint64_t>(kAppletResourceUserId);
             return 0;
         });
+#ifdef _WIN32
         s.add_cmd(10, "AcquireForegroundRights", ignored("AcquireForegroundRights"));
+#else
+        s.add_cmd(10, "AcquireForegroundRights", [](Request&, Response&) -> uint32_t {
+            std::lock_guard<std::mutex> lk(mu());
+            if (!st().host_focus_known) {
+                NXLOG_W("am", "AcquireForegroundRights: host focus integration not implemented by this embedding");
+                return kernel::kNotImplemented;
+            }
+            if (st().focus != kFocusInFocus) {
+                NXLOG_W("am", "AcquireForegroundRights: rejected while the host window is unfocused");
+                return kernel::kInvalidState;
+            }
+            st().foreground_rights = true;
+            return 0;
+        });
+#endif
         s.add_cmd(11, "ReleaseForegroundRights", ignored("ReleaseForegroundRights"));
         s.add_cmd(12, "RejectToChangeIntoBackground", ignored("RejectToChangeIntoBackground"));
     });
@@ -967,8 +1283,29 @@ ServicePtr make_library_applet_accessor(uint32_t full_id, uint32_t mode) {
     a->id = full_id & 0xFFFF;
     a->mode = mode;
     return make_iface("ILibraryAppletAccessor", [a](Service& s) {
+        auto applet_ignored = [a](const char* name, size_t zero_bytes = 0) -> Handler {
+#ifdef _WIN32
+            (void)a;
+#else
+            // These synchronous applets need no foreground, GPU time or process exit.
+            if (a->id == kAppletIdError || cancelled_applet(a->id))
+                return [name, zero_bytes](Request&, Response& rsp) -> uint32_t {
+                    NXLOG_D("am", "%s: accepted for a noninteractive applet, no host UI action", name);
+                    rsp.out.insert(rsp.out.end(), zero_bytes, uint8_t{0});
+                    return 0;
+                };
+#endif
+            return ignored(name, zero_bytes);
+        };
         s.add_cmd(0, "GetAppletStateChangedEvent", [a](Request&, Response& rsp) -> uint32_t {
-            rsp.out_copy.push_back(a->state_event.new_handle());
+            const auto handle = a->state_event.new_handle();
+#ifndef _WIN32
+            if (!handle) {
+                NXLOG_W("am", "GetAppletStateChangedEvent: event handle allocation failed");
+                return kernel::kOutOfHandles;
+            }
+#endif
+            rsp.out_copy.push_back(handle);
             return 0;
         });
         s.add_cmd(1, "IsCompleted", [a](Request&, Response& rsp) -> uint32_t {
@@ -1012,8 +1349,8 @@ ServicePtr make_library_applet_accessor(uint32_t full_id, uint32_t mode) {
         s.add_cmd(30, "GetResult", [a](Request&, Response&) -> uint32_t {
             return cancelled_applet(a->id) ? kAppletCanceled : 0;
         });
-        s.add_cmd(50, "SetOutOfFocusApplicationSuspendingEnabled", ignored("SetOutOfFocusApplicationSuspendingEnabled"));
-        s.add_cmd(60, "PresetLibraryAppletGpuTimeSliceZero", ignored("PresetLibraryAppletGpuTimeSliceZero"));
+        s.add_cmd(50, "SetOutOfFocusApplicationSuspendingEnabled", applet_ignored("SetOutOfFocusApplicationSuspendingEnabled"));
+        s.add_cmd(60, "PresetLibraryAppletGpuTimeSliceZero", applet_ignored("PresetLibraryAppletGpuTimeSliceZero"));
         s.add_cmd(100, "PushInData", [a](Request& req, Response&) -> uint32_t {
             std::shared_ptr<Bytes> d = storage_bytes(req);
             if (!d) return kInvalidStorage;
@@ -1039,30 +1376,56 @@ ServicePtr make_library_applet_accessor(uint32_t full_id, uint32_t mode) {
             return pop_storage(a->interactive_out, a->interactive_out_event, rsp);
         });
         s.add_cmd(105, "GetPopOutDataEvent", [a](Request&, Response& rsp) -> uint32_t {
-            rsp.out_copy.push_back(a->out_event.new_handle());
+            const auto handle = a->out_event.new_handle();
+#ifndef _WIN32
+            if (!handle) {
+                NXLOG_W("am", "GetPopOutDataEvent: event handle allocation failed");
+                return kernel::kOutOfHandles;
+            }
+#endif
+            rsp.out_copy.push_back(handle);
             return 0;
         });
         s.add_cmd(106, "GetPopInteractiveOutDataEvent", [a](Request&, Response& rsp) -> uint32_t {
-            rsp.out_copy.push_back(a->interactive_out_event.new_handle());
+            const auto handle = a->interactive_out_event.new_handle();
+#ifndef _WIN32
+            if (!handle) {
+                NXLOG_W("am", "GetPopInteractiveOutDataEvent: event handle allocation failed");
+                return kernel::kOutOfHandles;
+            }
+#endif
+            rsp.out_copy.push_back(handle);
             return 0;
         });
-        s.add_cmd(110, "NeedsToExitProcess", ignored("NeedsToExitProcess", 1));
+        s.add_cmd(110, "NeedsToExitProcess", applet_ignored("NeedsToExitProcess", 1));
         s.add_cmd(120, "GetLibraryAppletInfo", [a](Request&, Response& rsp) -> uint32_t {
             rsp.push<uint32_t>(a->full_id);
             rsp.push<uint32_t>(a->mode);
             return 0;
         });
-        s.add_cmd(150, "RequestForAppletToGetForeground", ignored("RequestForAppletToGetForeground"));
+        s.add_cmd(150, "RequestForAppletToGetForeground", applet_ignored("RequestForAppletToGetForeground"));
         // Switch 2: one input bool, no output (sdk proxy at 0x75001bd560). Name and meaning unknown; accepted.
-        s.add_cmd(90, "Cmd90", ignored("ILibraryAppletAccessor Cmd90"));
+        s.add_cmd(90, "Cmd90", applet_ignored("ILibraryAppletAccessor Cmd90"));
     });
 }
 
 // CreateLibraryApplet(u32 applet id, u32 library applet mode) and CreateLibraryAppletEx (the same two words first). The inline
 // keyboard (a partial-foreground mode) is refused: it talks a different protocol the game would wait on forever.
 uint32_t create_library_applet(const char* cmd, Request& req, Response& rsp) {
+#ifndef _WIN32
+    if (req.in_size < 2 * sizeof(uint32_t)) {
+        NXLOG_W("am", "%s: applet ID and mode require 8 input bytes, received %zu", cmd, req.in_size);
+        return kernel::kInvalidSize;
+    }
+#endif
     const uint32_t id = req.arg<uint32_t>(0);
     const uint32_t mode = req.arg<uint32_t>(4);
+#ifndef _WIN32
+    if (mode != kAppletModeAllForeground || ((id & 0xFFFF) != kAppletIdError && !cancelled_applet(id & 0xFFFF))) {
+        NXLOG_W("am", "%s(applet 0x%x, mode %u): no POSIX host UI/protocol implementation", cmd, id, mode);
+        return kLibraryAppletFailed;
+    }
+#endif
     if ((id & 0xFFFF) == kAppletIdSwkbd && mode != kAppletModeAllForeground) {
         NXLOG_W("am", "%s(applet 0x%x, mode %u): the inline software keyboard is not supported", cmd, id, mode);
         return kLibraryAppletFailed;
@@ -1072,14 +1435,28 @@ uint32_t create_library_applet(const char* cmd, Request& req, Response& rsp) {
     return 0;
 }
 
-// The guest bytes behind a transfer memory handle, copied (the keyboard's work buffer: the initial text). Zeros when unreadable.
+// The guest bytes behind a transfer memory handle, copied. Windows retains its legacy zero fallback; POSIX rejects unreadable input.
 std::shared_ptr<Bytes> transfer_memory_bytes(const Request& req, int64_t size) {
+#ifdef _WIN32
     auto d = std::make_shared<Bytes>(static_cast<size_t>(size), uint8_t{0});
     if (!req.in_copy.empty())
         if (auto tm = kernel::handle_as<kernel::KTransferMemory>(req.in_copy[0]))
             if (tm->addr && size > 0 && static_cast<uint64_t>(size) <= tm->size && mem::is_mapped(tm->addr, static_cast<uint64_t>(size)))
                 std::memcpy(d->data(), reinterpret_cast<const void*>(tm->addr), static_cast<size_t>(size));
     return d;
+#else
+    const auto tm = req.in_copy.empty() ? nullptr : kernel::handle_as<kernel::KTransferMemory>(req.in_copy[0]);
+    if (!tm || static_cast<uint64_t>(size) > tm->size) {
+        NXLOG_W("am", "transfer storage: missing transfer memory or size exceeds its extent");
+        return nullptr;
+    }
+    auto d = std::make_shared<Bytes>(static_cast<size_t>(size), uint8_t{0});
+    if (!mem::copy_from_guest(tm->addr, d->data(), static_cast<uint64_t>(size))) {
+        NXLOG_W("am", "transfer storage: input is not owned readable guest memory");
+        return nullptr;
+    }
+    return d;
+#endif
 }
 
 // ILibraryAppletCreator: the library applets above, and the storages handed to them.
@@ -1101,14 +1478,18 @@ ServicePtr make_library_applet_creator() {
         s.add_cmd(11, "CreateTransferMemoryStorage", [](Request& req, Response& rsp) -> uint32_t {
             const int64_t size = req.arg<int64_t>(8);
             if (!storage_size_ok(size)) return kOutOfMemory;
-            rsp.push_object(new_storage(transfer_memory_bytes(req, size)));
+            auto bytes = transfer_memory_bytes(req, size);
+            if (!bytes) return kInvalidStorage;
+            rsp.push_object(new_storage(std::move(bytes)));
             close_copies(req);
             return 0;
         });
         s.add_cmd(12, "CreateHandleStorage", [](Request& req, Response& rsp) -> uint32_t {
             const int64_t size = req.arg<int64_t>(0);
             if (!storage_size_ok(size)) return kOutOfMemory;
-            rsp.push_object(new_storage(transfer_memory_bytes(req, size)));
+            auto bytes = transfer_memory_bytes(req, size);
+            if (!bytes) return kInvalidStorage;
+            rsp.push_object(new_storage(std::move(bytes)));
             close_copies(req);
             return 0;
         });
@@ -1141,8 +1522,8 @@ Language desired_language() {
 }
 
 // IApplicationFunctions: launch parameters, save data sizes, the language and display version, and the events that never fire.
-ServicePtr make_application_functions() {
-    return make_iface("IApplicationFunctions", [](Service& s) {
+ServicePtr make_application_functions(std::shared_ptr<SaveNamespace> saves) {
+    return make_iface("IApplicationFunctions", [saves](Service& s) {
         s.add_cmd(1, "PopLaunchParameter", [](Request& req, Response& rsp) -> uint32_t {
             const uint32_t kind = req.arg<uint32_t>(0);
             if (kind == kLaunchParamUserChannel) {
@@ -1172,23 +1553,67 @@ ServicePtr make_application_functions() {
             return kNoData;
         });
         // EnsureSaveData(Uid) -> u64 required size: the account save data of the title, created when it is missing.
-        s.add_cmd(20, "EnsureSaveData", [](Request& req, Response& rsp) -> uint32_t {
+        s.add_cmd(20, "EnsureSaveData", [saves](Request& req, Response& rsp) -> uint32_t {
+#ifdef _WIN32
+            (void)saves;
             const uint64_t hi = req.arg<uint64_t>(0);   // Uid in memory order: first u64 = hi
             const uint64_t lo = req.arg<uint64_t>(8);
             bool created = false;
             const uint32_t rc = fsapi::ensure_account_save(hi, lo, &created);
             rsp.push<uint64_t>(0);   // nothing is missing: the space and the save are there
             return rc;
+#else
+            if (!saves) {
+                NXLOG_W("am", "EnsureSaveData: no save namespace was selected; no save access");
+                return kernel::kNotImplemented;
+            }
+            // Uid (16 bytes, first u64 = hi); no PID, handles, buffers or objects.
+            if (req.in_size < 16) return kernel::kInvalidSize;
+            if (req.has_pid || !req.in_copy.empty() || !req.in_move.empty() || !req.in_services.empty() ||
+                !req.a.empty() || !req.b.empty() || !req.w.empty() || !req.x.empty() || !req.c.empty()) {
+                NXLOG_W("am", "EnsureSaveData takes only a UID: no PID, buffers, handles or input interfaces");
+                return kernel::kInvalidCombination;
+            }
+            const uint32_t rc = save_namespace_ensure(saves, req.arg<uint64_t>(0), req.arg<uint64_t>(8));
+            if (rc) return rc;
+            rsp.push<uint64_t>(0);   // nothing is missing: the save exists in the selected namespace
+            return 0;
+#endif
         });
         s.add_cmd(21, "GetDesiredLanguage", [](Request&, Response& rsp) -> uint32_t {
             rsp.push<uint64_t>(language_code_u64(desired_language()));
             return 0;
         });
+#ifdef _WIN32
         s.add_cmd(22, "SetTerminateResult", ignored("SetTerminateResult"));
-        // Switch 2 commands with no input (sdk proxies 0x75001bd9f8 / 0x75001bda04): 320 returns two bytes, 321 one byte. Names unknown;
-        // zeros (false) is what boot ran on, and nothing reads them as an object.
+#else
+        s.add_cmd(22, "SetTerminateResult", [](Request& req, Response&) -> uint32_t {
+            if (req.in_size < 4) return kernel::kInvalidSize;
+            const auto result = req.arg<uint32_t>(0);
+            {
+                std::lock_guard lock(mu());
+                st().terminate_result = result;
+            }
+            NXLOG_I("am", "SetTerminateResult: retained Result 0x%08x for application termination", result);
+            return 0;
+        });
+#endif
+#ifdef _WIN32
         s.add_cmd(320, "Cmd320", ignored("IApplicationFunctions Cmd320", 2));
         s.add_cmd(321, "Cmd321", ignored("IApplicationFunctions Cmd321", 1));
+#else
+        // InitializeApplet applies these to screenshot/recording and RTC sharing permissions.
+        // This backend has no capture/sharing producer and rejects their enabling controls.
+        s.add_cmd(320, "GetInitialCaptureEnabled", [](Request&, Response& rsp) -> uint32_t {
+            rsp.push<uint8_t>(0);
+            rsp.push<uint8_t>(0);
+            return 0;
+        });
+        s.add_cmd(321, "GetInitialRtcSharingEnabled", [](Request&, Response& rsp) -> uint32_t {
+            rsp.push<uint8_t>(0);
+            return 0;
+        });
+#endif
         s.add_cmd(23, "GetDisplayVersion", [](Request&, Response& rsp) -> uint32_t {
             const std::string& v = profile().display_version;
             push_bytes(rsp, v.data(), v.size() < 15 ? v.size() : 15, 16);   // NUL-terminated 16-byte string
@@ -1223,7 +1648,16 @@ ServicePtr make_application_functions() {
                     normal = st().save_normal;
                     journal = st().save_journal;
                 }
-                if (!extended) rc = fsapi::account_save_size(hi, lo, &normal, &journal);
+                if (!extended) {
+#ifdef _WIN32
+                    rc = fsapi::account_save_size(hi, lo, &normal, &journal);
+#else
+                    (void)hi;
+                    (void)lo;
+                    NXLOG_W("am", "GetSaveDataSize: not implemented by the POSIX backend; no save access");
+                    return kernel::kNotImplemented;
+#endif
+                }
             }
             rsp.push<int64_t>(normal);
             rsp.push<int64_t>(journal);
@@ -1240,6 +1674,10 @@ ServicePtr make_application_functions() {
             return 0;
         });
         s.add_cmd(40, "NotifyRunning", [](Request&, Response& rsp) -> uint32_t {
+#ifndef _WIN32
+            std::lock_guard guard(mu());
+            st().running = true;
+#endif
             rsp.push<uint8_t>(1);
             return 0;
         });
@@ -1267,7 +1705,16 @@ ServicePtr make_application_functions() {
         });
         s.add_cmd(101, "SetApplicationCopyrightImage", ignored("SetApplicationCopyrightImage"));
         s.add_cmd(110, "QueryApplicationPlayStatistics", ignored("QueryApplicationPlayStatistics", 4));
+#ifdef _WIN32
         s.add_cmd(120, "ExecuteProgram", ignored("ExecuteProgram"));
+#else
+        s.add_cmd(120, "ExecuteProgram", [](Request&, Response&) -> uint32_t {
+            std::lock_guard<std::mutex> lk(mu());
+            NXLOG_W("am", "ExecuteProgram: not implemented by the POSIX backend (library-applet exit policy %d); no program launched",
+                    st().request_library_applet_exit_at_next_program ? 1 : 0);
+            return kernel::kNotImplemented;
+        });
+#endif
         s.add_cmd(121, "ClearUserChannel", [](Request&, Response&) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
             st().user_channel.clear();
@@ -1314,12 +1761,66 @@ ServicePtr make_application_functions() {
             rsp.out_copy.push_back(never_event().new_handle());
             return 0;
         });
+#ifndef _WIN32
+        s.add_cmd(25, "ExtendSaveData", ignored("ExtendSaveData: no POSIX save provider"));
+        s.add_cmd(26, "GetSaveDataSize", ignored("GetSaveDataSize: no POSIX save provider"));
+        s.add_cmd(37, "GetLimitedApplicationLicenseUpgradableEvent", ignored("GetLimitedApplicationLicenseUpgradableEvent: no license provider"));
+        s.add_cmd(50, "GetPseudoDeviceId", ignored("GetPseudoDeviceId: no device-identity provider"));
+        s.add_cmd(65, "IsGamePlayRecordingSupported", [](Request&, Response& rsp) -> uint32_t {
+            rsp.push<uint8_t>(0);
+            return 0;
+        });
+        s.add_cmd(66, "InitializeGamePlayRecording", ignored("InitializeGamePlayRecording: no capture provider"));
+        s.add_cmd(100, "InitializeApplicationCopyrightFrameBuffer", ignored("InitializeApplicationCopyrightFrameBuffer: no capture overlay provider"));
+        s.add_cmd(130, "GetGpuErrorDetectedSystemEvent", [](Request&, Response& rsp) { return copy_gpu_error_event(rsp); });
+        s.add_cmd(140, "GetFriendInvitationStorageChannelEvent", ignored("GetFriendInvitationStorageChannelEvent: no notification producer"));
+        s.add_cmd(141, "TryPopFromFriendInvitationStorageChannel", ignored("TryPopFromFriendInvitationStorageChannel: no notification producer"));
+        s.add_cmd(150, "GetNotificationStorageChannelEvent", ignored("GetNotificationStorageChannelEvent: no notification producer"));
+        s.add_cmd(151, "TryPopFromNotificationStorageChannel", ignored("TryPopFromNotificationStorageChannel: no notification producer"));
+        s.add_cmd(160, "GetHealthWarningDisappearedSystemEvent", ignored("GetHealthWarningDisappearedSystemEvent: no health-warning provider"));
+        // The SDK polls/clears this manual event before refreshing its operation-mode cache.
+        s.add_cmd(210, "GetOperationModeRefreshEvent", [](Request&, Response& rsp) -> uint32_t {
+            std::lock_guard guard(mu());
+            try {
+                rsp.out_copy.reserve(rsp.out_copy.size() + 1);
+                const auto handle = st().operation_mode_refresh_event.new_handle();
+                if (!handle) {
+                    NXLOG_W("am", "GetOperationModeRefreshEvent: no kernel handle available");
+                    return kernel::kOutOfHandles;
+                }
+                rsp.out_copy.push_back(handle);
+            } catch (const std::bad_alloc&) {
+                NXLOG_W("am", "GetOperationModeRefreshEvent: allocation failed");
+                return kernel::kOutOfMemory;
+            }
+            return 0;
+        });
+#endif
     });
 }
 
+#ifndef _WIN32
+ServicePtr make_performance_functions() {
+    return make_iface("IPerformanceFunctions", [](Service& s) {
+        s.add_cmd(0, "IsCpuOverclockEnabled", [](Request&, Response& rsp) -> uint32_t {
+            rsp.push<uint8_t>(amctl::performance_snapshot().cpu_overclock_enabled ? 1 : 0);
+            return 0;
+        });
+        s.add_cmd(1, "SetCpuOverclockEnabled", [](Request& req, Response&) -> uint32_t {
+            if (req.in_size < 1 || req.arg<uint8_t>(0) > 1) {
+                NXLOG_W("am", "SetCpuOverclockEnabled: expected a Boolean overclock request");
+                return kernel::kInvalidCombination;
+            }
+            amctl::set_cpu_overclock_enabled(req.arg<uint8_t>(0) != 0);
+            return 0;
+        });
+    });
+}
+#endif
+
 // IApplicationProxy: the interfaces of one application. Display, process-winding and debug functions are empty here.
-ServicePtr make_application_proxy() {
-    return make_iface("IApplicationProxy", [](Service& s) {
+ServicePtr make_application_proxy(std::shared_ptr<SaveNamespace> saves) {
+    return make_iface("IApplicationProxy", [saves](Service& s) {
         s.add_cmd(0, "GetCommonStateGetter", [](Request&, Response& rsp) -> uint32_t {
             rsp.push_object(make_common_state_getter());
             return 0;
@@ -1340,11 +1841,15 @@ ServicePtr make_application_proxy() {
             rsp.push_object(make_iface("IDisplayController", [](Service&) {}));
             return 0;
         });
-        // Switch 2 (switchbrew [S2]): 40 IPerformanceFunctions, 60 IGraphicsScalingParametersFunctions. Commands unknown so far:
-        // stub objects that log what the game asks of them.
+        // Switch 2 (switchbrew [S2]): 40 IPerformanceFunctions, 60 IGraphicsScalingParametersFunctions.
         s.add_cmd(40, "GetPerformanceFunctions", [](Request&, Response& rsp) -> uint32_t {
+#ifdef _WIN32
             rsp.push_object(std::make_shared<ipc::StubService>("IPerformanceFunctions"));
             return 0;
+#else
+            rsp.push_object(make_performance_functions());
+            return 0;
+#endif
         });
         s.add_cmd(60, "GetGraphicsScalingParametersFunctions", [](Request&, Response& rsp) -> uint32_t {
             // nn::oe::GetCurrentGraphicsScale (sdk) maps the first word of cmd 10 to a scale level: 10 -> 0, 20 -> 1, 30 -> 2 (anything else
@@ -1353,6 +1858,7 @@ ServicePtr make_application_proxy() {
             // (10, 20 or 30) picks another answer.
             rsp.push_object(make_iface("IGraphicsScalingParametersFunctions", [](Service& g) {
                 g.add_cmd(10, "GetGraphicsScalingParameters", [](Request&, Response& r) -> uint32_t {
+#ifdef _WIN32
                     static const uint32_t answer = [] {
                         const int64_t v = nxrt::config_get_int("am", "graphics_scale", 10);
                         return (v == 20 || v == 30) ? static_cast<uint32_t>(v) : 10u;
@@ -1360,9 +1866,28 @@ ServicePtr make_application_proxy() {
                     r.push<uint32_t>(answer);
                     r.push<uint32_t>(0);
                     r.push<uint64_t>(0);
+#else
+                    std::lock_guard lock(mu());
+                    if (!st().graphics_scale) return kernel::kInvalidCombination;
+                    r.push<uint32_t>(st().graphics_scale);
+                    r.push<uint32_t>(0);
+                    r.push<uint32_t>(0);
+#endif
                     return 0;
                 });
+#ifdef _WIN32
                 g.add_cmd(1050, "SetGraphicsScalingNotification (S2)", [](Request&, Response&) -> uint32_t { return 0; });
+#else
+                g.add_cmd(1050, "SetGraphicsScaleChangedNotificationEnabled", [](Request& req, Response&) -> uint32_t {
+                    if (req.in_size < 1 || req.arg<uint8_t>(0) > 1) {
+                        NXLOG_W("am", "SetGraphicsScaleChangedNotificationEnabled: invalid Boolean input");
+                        return kernel::kInvalidCombination;
+                    }
+                    std::lock_guard lock(mu());
+                    st().graphics_scale_notify = req.arg<uint8_t>(0) != 0;
+                    return 0;
+                });
+#endif
             }));
             return 0;
         });
@@ -1374,8 +1899,8 @@ ServicePtr make_application_proxy() {
             rsp.push_object(make_library_applet_creator());
             return 0;
         });
-        s.add_cmd(20, "GetApplicationFunctions", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push_object(make_application_functions());
+        s.add_cmd(20, "GetApplicationFunctions", [saves](Request&, Response& rsp) -> uint32_t {
+            rsp.push_object(make_application_functions(saves));
             return 0;
         });
         s.add_cmd(1000, "GetDebugFunctions", [](Request&, Response& rsp) -> uint32_t {
@@ -1387,19 +1912,19 @@ ServicePtr make_application_proxy() {
 
 // appletOE: IApplicationProxyService, OpenApplicationProxy(pid, process copy). appletAE: IAllSystemAppletProxiesService, whose
 // OpenSystemApplicationProxy (350) answers the same proxy.
-ServicePtr make_applet_service(const char* name, bool is_system) {
-    return make_iface(name, [is_system](Service& s) {
+ServicePtr make_applet_service(const char* name, bool is_system, std::shared_ptr<SaveNamespace> saves = {}) {
+    return make_iface(name, [is_system, saves](Service& s) {
         const uint32_t open_cmd = is_system ? 350u : 0u;
         s.add_cmd(open_cmd, is_system ? "OpenSystemApplicationProxy" : "OpenApplicationProxy",
-                  [](Request& req, Response& rsp) -> uint32_t {
+                  [saves](Request& req, Response& rsp) -> uint32_t {
                       close_copies(req);   // the process handle is not kept
-                      rsp.push_object(make_application_proxy());
+                      rsp.push_object(make_application_proxy(saves));
                       return 0;
                   });
         if (!is_system)   // Switch 2 SDKs open the proxy with OpenApplicationProxy2 (10); same answer
-            s.add_cmd(10, "OpenApplicationProxy2", [](Request& req, Response& rsp) -> uint32_t {
+            s.add_cmd(10, "OpenApplicationProxy2", [saves](Request& req, Response& rsp) -> uint32_t {
                 close_copies(req);
-                rsp.push_object(make_application_proxy());
+                rsp.push_object(make_application_proxy(saves));
                 return 0;
             });
     });
@@ -1412,8 +1937,21 @@ void register_am() {
     add("appletAE", [] { return make_applet_service("appletAE", true); });
 }
 
+#ifndef _WIN32
+void register_am(std::shared_ptr<SaveNamespace> saves) {
+    add("appletOE", [saves] { return make_applet_service("appletOE", false, saves); });
+    add("appletAE", [saves] { return make_applet_service("appletAE", true, saves); });
+}
+#endif
+
 void am_reset() {
+#ifndef _WIN32
+    amctl::set_gpu_error_event_provider({});
+#endif
     std::lock_guard<std::mutex> lk(mu());
+#ifndef _WIN32
+    lifecycle::set_suspended(false);
+#endif
     st() = fresh_state();
 }
 
@@ -1423,18 +1961,99 @@ bool prompt_enabled() { return prompt_flag().load(); }
 }  // namespace swkbdui
 
 namespace amctl {
+#ifndef _WIN32
+void notify_exit_request() {
+    std::lock_guard guard(mu());
+    queue_message(4);
+}
+#endif
 
 void set_docked(bool docked) {
     std::lock_guard<std::mutex> lk(mu());
+#ifndef _WIN32
+    if (st().docked == docked) return;
+    const auto old_mode = performance_mode_locked();
+    uint32_t old_w = 0, old_h = 0, w = 0, h = 0;
+    default_resolution(st().docked, &old_w, &old_h);
+    default_resolution(docked, &w, &h);
+#endif
     st().docked = docked;
+#ifndef _WIN32
+    st().operation_mode_refresh_event.signal();
+#endif
     if (st().operation_notify) queue_message(kMsgOperationModeChanged);
+#ifdef _WIN32
     if (st().performance_notify) queue_message(kMsgPerformanceModeChanged);
+#else
+    if (w != old_w || h != old_h) st().resolution_event.signal();
+    performance_changed_locked(old_mode);
+#endif
 }
 
 void set_focus(bool in_focus) {
+#ifdef _WIN32
     std::lock_guard<std::mutex> lk(mu());
     st().focus = in_focus ? kFocusInFocus : kFocusOutOfFocus;
     queue_message(kMsgFocusStateChanged);
+#else
+    set_host_state(true, in_focus, true);
+#endif
+}
+
+void set_host_state(bool resumed, bool focused, bool surface_available) {
+#ifdef _WIN32
+    set_focus(resumed && focused && surface_available);
+#else
+    std::lock_guard<std::mutex> lk(mu());
+    auto& s = st();
+    const uint8_t focus = !resumed ? uint8_t{3} : (focused && surface_available ? kFocusInFocus : kFocusOutOfFocus);
+    const bool changed = !s.host_focus_known || s.focus != focus;
+    s.host_focus_known = true;
+    s.host_resumed = resumed;
+    s.surface_available = surface_available;
+    s.focus = focus;
+    if (focus != kFocusInFocus) s.foreground_rights = false;
+    if (changed) queue_message(kMsgFocusStateChanged);
+    update_suspend_locked();
+#endif
+}
+
+uint32_t set_focus_handling_mode(uint8_t first, uint8_t second, uint8_t third) {
+#ifdef _WIN32
+    (void)first; (void)second; (void)third;
+    NXLOG_W("am", "cooperative focus policy is a POSIX-only embedding API");
+    return kernel::kNotImplemented;
+#else
+    if (!((first <= 1 && second == 0 && third == 1) || (first == 1 && second == 1 && third == 0))) {
+        NXLOG_W("am", "unsupported focus policy (%u,%u,%u)", first, second, third);
+        return kernel::kInvalidCombination;
+    }
+    std::lock_guard<std::mutex> lk(mu());
+    if (!policy_ready_locked()) return kernel::kNotImplemented;
+    st().focus_policy_set = true;
+    st().focus_flags = {first, second, third};
+    st().suspend_home_sleep = third != 0;
+    NXLOG_D("am", "SetFocusHandlingMode accepted (%u,%u,%u)", static_cast<unsigned>(first),
+            static_cast<unsigned>(second), static_cast<unsigned>(third));
+    update_suspend_locked();
+    return 0;
+#endif
+}
+
+uint32_t set_out_of_focus_suspending(bool enabled) {
+#ifdef _WIN32
+    (void)enabled;
+    NXLOG_W("am", "cooperative focus policy is a POSIX-only embedding API");
+    return kernel::kNotImplemented;
+#else
+    std::lock_guard<std::mutex> lk(mu());
+    if (!policy_ready_locked()) return kernel::kNotImplemented;
+    st().always_suspend = enabled;
+    NXLOG_D("am", "SetOutOfFocusSuspendingEnabled accepted %s", enabled ? "true" : "false");
+    st().focus_policy_set = true;
+    update_suspend_locked();
+    return 0;
+#endif
 }
 
 bool docked() {
@@ -1446,6 +2065,81 @@ bool in_focus() {
     std::lock_guard<std::mutex> lk(mu());
     return st().focus == kFocusInFocus;
 }
+
+#ifndef _WIN32
+void set_gpu_error_event_provider(GpuErrorEventProvider provider) {
+    GpuErrorEventProvider old;
+    {
+        std::lock_guard lock(gpu_error_provider().mutex);
+        old = std::exchange(gpu_error_provider().provider, std::move(provider));
+    }
+}
+uint32_t set_graphics_scale(uint32_t scale) {
+    if (scale != 10 && scale != 20 && scale != 30) {
+        NXLOG_W("am", "set_graphics_scale: invalid virtual quality policy");
+        return kernel::kInvalidCombination;
+    }
+    std::lock_guard lock(mu());
+    if (st().graphics_scale == scale) return 0;
+    st().graphics_scale = scale;
+    if (st().graphics_scale_notify) queue_message(kMsgGraphicsScaleChanged);
+    return 0;
+}
+PerformanceSnapshot performance_snapshot() {
+    std::lock_guard guard(mu());
+    return {performance_mode_locked(), st().cpu_boost_mode,
+            {performance_config_locked(0), performance_config_locked(1)}, st().cpu_overclock_enabled};
+}
+uint32_t set_cpu_boost_mode(uint32_t mode) {
+    if (mode > 2) {
+        NXLOG_W("am", "SetCpuBoostMode: invalid mode %u", mode);
+        return kernel::kInvalidCombination;
+    }
+    std::lock_guard guard(mu());
+    st().cpu_boost_mode = mode;
+    return 0;
+}
+uint32_t set_performance_mode(uint32_t mode) {
+    if (mode > 1) {
+        NXLOG_W("apm", "RequestPerformanceMode: invalid mode %u", mode);
+        return res(148, 1);
+    }
+    std::lock_guard guard(mu());
+    const auto old_mode = performance_mode_locked();
+    st().performance_mode = mode;
+    performance_changed_locked(old_mode);
+    return 0;
+}
+uint32_t set_performance_configuration(uint32_t mode, uint32_t configuration) {
+    constexpr std::array<uint32_t, 16> known{0x10000, 0x10001, 0x20000, 0x20001, 0x20003, 0x20004,
+        0x20005, 0x20006, 0x92220007, 0x92220008, 0x92220009, 0x9222000a, 0x9222000b, 0x9222000c,
+        0x10002, 0x20002};
+    if (mode > 1 || std::find(known.begin(), known.end(), configuration) == known.end() ||
+        (!mode && (configuration == 0x10001 || configuration == 0x20000))) {
+        NXLOG_W("apm", "SetPerformanceConfiguration: invalid mode/configuration (%u, 0x%x)", mode, configuration);
+        return res(148, 1);
+    }
+    if (configuration == 0x10002 || configuration == 0x20002) {
+        NXLOG_W("apm", "SetPerformanceConfiguration: SDEV profiles not implemented by the POSIX backend");
+        return kernel::kNotImplemented;
+    }
+    std::lock_guard guard(mu());
+    st().performance_config[mode] = configuration;
+    return 0;
+}
+void set_cpu_overclock_enabled(bool enabled) {
+    std::lock_guard guard(mu());
+    st().cpu_overclock_enabled = enabled;
+}
+bool application_running() {
+    std::lock_guard guard(mu());
+    return st().running;
+}
+std::optional<uint32_t> termination_result() {
+    std::lock_guard lock(mu());
+    return st().terminate_result;
+}
+#endif
 
 }  // namespace amctl
 

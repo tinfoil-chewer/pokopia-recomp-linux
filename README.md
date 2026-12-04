@@ -107,6 +107,10 @@ building, and what you are trusting.
 
 ### Building
 
+The separate [native Android component experiment](android/README.md) isolates an
+asset-free part of the runtime for NDK/ARM64 bring-up. It is not an Android game
+port; the supported game build below remains Windows x64 through Wine/Proton.
+
 - **The runtime** (`pkp_rt.dll`): `linux/winbuild/build.sh` (podman, clang-cl and lld-link). `linux/winbuild/build.sh sdk`
   downloads the MSVC C runtime and the Windows SDK once, with [xwin](https://github.com/Jake-Shadle/xwin); running it means you
   accept Microsoft's licence terms for them.

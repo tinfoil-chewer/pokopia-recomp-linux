@@ -17,20 +17,21 @@ namespace nxrt {
 // Ctx and the watchdog can dump its stack. The registry is independent of the kernel's thread objects.
 struct ThreadRecord {
     std::string name;
-    uint32_t host_tid = 0;        // GetCurrentThreadId
-    void* host_handle = nullptr;  // a real HANDLE opened with THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION
+    uint32_t host_tid = 0;        // native thread id
+    void* host_handle = nullptr;  // Windows capture HANDLE; always null on the experimental POSIX core
     ::Ctx* ctx = nullptr;         // guest registers of the thread (may be null for a host-only thread)
     uint64_t guest_tid = 0;       // kernel thread id (0 = none)
 };
 // Registers the calling thread (duplicates the pseudo handle into a real one). Sets the thread-local "current Ctx" used by
-// the crash handler. Returns the record index (handle for diag_unregister_thread).
+// the crash handler. POSIX records metadata/context only, without suspension/capture handles. Returns the record index.
 size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid = 0);
 void diag_unregister_thread();                 // the calling thread; closes its handle
 void diag_set_thread_ctx(::Ctx* ctx);          // the Ctx now running on this thread (call_guest nesting restores the old one)
 ::Ctx* diag_thread_ctx();                      // thread-local current Ctx or nullptr
 std::vector<ThreadRecord> diag_threads();      // snapshot of the registry (names, tids, Ctx only: host_handle is always null; use diag_threads_dup for a usable handle)
 // Like diag_threads, but every host_handle is a private duplicate made under the registry lock, so a thread that unregisters meanwhile cannot
-// close it under the caller. The caller must pass the vector to diag_threads_release when done.
+// close it under the caller. POSIX logs unsupported native capture and returns metadata only.
+// The caller must pass the vector to diag_threads_release when done.
 std::vector<ThreadRecord> diag_threads_dup();
 void diag_threads_release(std::vector<ThreadRecord>& recs);   // closes the duplicates and clears the vector
 

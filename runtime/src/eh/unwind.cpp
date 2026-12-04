@@ -22,9 +22,12 @@
 // Reference: the oracle's recomp/oracle/e2e/rt/eh_rt.cpp (S1, GPL-3.0-or-later) for the table walk and landing protocol; this file adds
 // two-phase search, typeinfo matching with class hierarchies (typeinfo.cpp), the libc++abi exception header protocol, per-thread
 // state, rethrow, nested exceptions and uncaught-exception reporting.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <atomic>
+#include <cstdlib>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -341,14 +344,18 @@ void legacy_forget(uint64_t exc) {
 
 uint64_t unwind(::Ctx* c, const Thrown& t, bool skip_first, bool legacy) {
     const Frame start = frame_from_ctx(c);
-    std::string why;
-    Handler h = search_phase(start, t, skip_first, &why);
-    if (!h.found) {
-        g_stats.uncaught.fetch_add(1, std::memory_order_relaxed);
-        NXLOG_E(kTag, "uncaught C++ exception of type %s (exception 0x%llx): no handler on the guest stack (%s)", describe_thrown(c, t).c_str(),
-                static_cast<unsigned long long>(t.exc), why.c_str());
-        NXLOG_E(kTag, "guest backtrace of the throw:\n%s", guest_backtrace(c).c_str());
-        return kUrcEndOfStack;
+    Handler h;
+    {
+        // Destroy diagnostic storage before cleanup_phase can longjmp into a guest catch frame.
+        std::string why;
+        h = search_phase(start, t, skip_first, &why);
+        if (!h.found) {
+            g_stats.uncaught.fetch_add(1, std::memory_order_relaxed);
+            NXLOG_E(kTag, "uncaught C++ exception of type %s (exception 0x%llx): no handler on the guest stack (%s)", describe_thrown(c, t).c_str(),
+                    static_cast<unsigned long long>(t.exc), why.c_str());
+            NXLOG_E(kTag, "guest backtrace of the throw:\n%s", guest_backtrace(c).c_str());
+            return kUrcEndOfStack;
+        }
     }
     if (t.header) {                                              // what libc++abi's personality leaves in the header for __cxa_begin_catch
         const AbiLayout g_abi = current_layout();
@@ -555,7 +562,11 @@ void terminate_process(::Ctx* c, const char* why) {
         h(c, why);
         return;
     }
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), kTerminateExitCode);
+#else
+    std::_Exit(kTerminateExitCode);
+#endif
 }
 
 Stats stats() {

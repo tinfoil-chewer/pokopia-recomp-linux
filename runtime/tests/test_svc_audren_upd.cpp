@@ -477,6 +477,14 @@ NXTEST(full_update_sequence_matches_csharp) {
 }
 
 // C# UpdateBehaviourInfo: the revision in BehaviourParameter must be valid and equal to the user revision.
+NXTEST(native_update_tag_matches_initialization_revision) {
+    RendererState state;
+    std::vector<uint8_t> input = BuildInput(DefaultHeader(), kRevision | (1 << 21));
+    std::vector<uint8_t> output(0x400, 0);
+    StateUpdater updater(Span<const uint8_t>(input), Span<uint8_t>(output), kProcessHandle, &state.behaviour);
+    CHECK_EQ(updater.UpdateBehaviourInfo(), ResultCode::Success);
+}
+
 NXTEST(wrong_revision_is_rejected) {
     {
         // Valid revision, but not the one the renderer runs with (REV9 instead of REV10).

@@ -15,7 +15,8 @@ def spec_from(a):
     if not kind:
         magic = open(a.input, 'rb').read(4)
         kind = 'nso' if magic == b'NSO0' else 'static_elf'
-    return {'kind': kind, 'path': a.input, 'base': int(a.base, 16), 'name': a.name, 'game': a.game, 'patches': a.patches, 'sites': a.sites, 'index': a.index}
+    return {'kind': kind, 'path': a.input, 'base': int(a.base, 16), 'name': a.name, 'game': a.game, 'patches': a.patches, 'sites': a.sites, 'index': a.index,
+            'guest_checkpoints': getattr(a, 'guest_checkpoints', False)}
 
 
 def main(argv=None):
@@ -28,6 +29,8 @@ def main(argv=None):
             p.add_argument('outdir')
             p.add_argument('--jobs', type=int, default=8)
             p.add_argument('--shards', type=int, default=0)
+            p.add_argument('--guest-checkpoints', action='store_true',
+                           help='experimental lifecycle polls at entries, basic blocks and bounded instruction intervals')
         p.add_argument('--game', default='generic')
         p.add_argument('--kind', choices=['nso', 'nx_elf', 'static_elf'])
         p.add_argument('--base', default='0x7100000000')

@@ -1,0 +1,55 @@
+Declare subgroup and extended-gather capabilities on the operations that use them.
+--- a/CodeGen/Spirv/Instructions.cs
++++ b/CodeGen/Spirv/Instructions.cs
+@@ -232,4 +232,5 @@
+             SpvInstruction execution = context.Constant(context.TypeU32(), Scope.Subgroup);
+
++            context.AddCapability(Capability.GroupNonUniformBallot);
+             SpvInstruction maskVector = context.GroupNonUniformBallot(uvec4Type, execution, context.Get(AggregateType.Bool, source));
+             SpvInstruction mask = context.CompositeExtract(context.TypeU32(), maskVector, (SpvLiteralInteger)operation.Index);
+@@ -1084,3 +1085,4 @@
+
++            context.AddCapability(Capability.GroupNonUniformShuffle);
+             SpvInstruction result = context.GroupNonUniformShuffle(context.TypeFP32(), context.Constant(context.TypeU32(), (int)Scope.Subgroup), value, index);
+
+@@ -1094,3 +1096,4 @@
+
++            context.AddCapability(Capability.GroupNonUniformShuffleRelative);
+             SpvInstruction result = context.GroupNonUniformShuffleDown(context.TypeFP32(), context.Constant(context.TypeU32(), (int)Scope.Subgroup), value, index);
+
+@@ -1104,3 +1107,4 @@
+
++            context.AddCapability(Capability.GroupNonUniformShuffleRelative);
+             SpvInstruction result = context.GroupNonUniformShuffleUp(context.TypeFP32(), context.Constant(context.TypeU32(), (int)Scope.Subgroup), value, index);
+
+@@ -1114,3 +1118,4 @@
+
++            context.AddCapability(Capability.GroupNonUniformShuffle);
+             SpvInstruction result = context.GroupNonUniformShuffleXor(context.TypeFP32(), context.Constant(context.TypeU32(), (int)Scope.Subgroup), value, index);
+
+@@ -1386,6 +1391,7 @@
+             }
+             else if (hasOffsets)
+             {
++                context.AddCapability(Capability.ImageGatherExtended);
+                 operandsMask |= ImageOperandsMask.ConstOffsets;
+                 SpvInstruction arrayv2 = context.TypeArray(context.TypeVector(context.TypeS32(), 2), context.Constant(context.TypeU32(), 4));
+                 operandsList.Add(context.ConstantComposite(arrayv2, offsets[0], offsets[1], offsets[2], offsets[3]));
+@@ -1569,4 +1575,5 @@
+         private static OperationResult GenerateVoteAll(CodeGenContext context, AstOperation operation)
+         {
++            context.AddCapability(Capability.GroupNonUniformVote);
+             SpvInstruction execution = context.Constant(context.TypeU32(), Scope.Subgroup);
+             SpvInstruction result = context.GroupNonUniformAll(context.TypeBool(), execution, context.Get(AggregateType.Bool, operation.GetSource(0)));
+@@ -1576,4 +1583,5 @@
+         private static OperationResult GenerateVoteAllEqual(CodeGenContext context, AstOperation operation)
+         {
++            context.AddCapability(Capability.GroupNonUniformVote);
+             SpvInstruction execution = context.Constant(context.TypeU32(), Scope.Subgroup);
+             SpvInstruction result = context.GroupNonUniformAllEqual(context.TypeBool(), execution, context.Get(AggregateType.Bool, operation.GetSource(0)));
+@@ -1583,4 +1591,5 @@
+         private static OperationResult GenerateVoteAny(CodeGenContext context, AstOperation operation)
+         {
++            context.AddCapability(Capability.GroupNonUniformVote);
+             SpvInstruction execution = context.Constant(context.TypeU32(), Scope.Subgroup);
+             SpvInstruction result = context.GroupNonUniformAny(context.TypeBool(), execution, context.Get(AggregateType.Bool, operation.GetSource(0)));

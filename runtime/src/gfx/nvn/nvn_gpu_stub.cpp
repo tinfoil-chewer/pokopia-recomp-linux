@@ -5,6 +5,8 @@
 #include <chrono>
 
 #include "nvn_gpu.h"
+#include "nvn_device_caps.h"
+#include "nxrt/log.h"
 
 namespace nxrt::nvn::be {
 // Destructors of host objects that own GPU resources (defined here so tests link without Vulkan).
@@ -18,6 +20,9 @@ std::atomic<uint64_t> g_serial{0};
 }
 bool active() { return false; }
 bool debug_labels() { return false; }
+NVNqueueGetErrorResult queue_error() { return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR; }
+void note_unsupported(const char* what) { NXLOG_W("nvn.gpu", "not implemented, skipped: %s (no NVN backend)", what); }
+int device_info(int info, int virtual_value) { return device_info_with_caps(info, virtual_value, DeviceInfoCaps{}); }
 uint64_t submit(const std::vector<Ref<CmdList>>& lists) { (void)lists; return ++g_serial; }
 uint64_t flush() { return g_serial.load(); }
 void finish() {}
@@ -30,6 +35,8 @@ void destroy_pool_gpu(PoolGpu*) {}
 void release_texture_gpu(Texture*) {}
 void prefetch_pool(MemoryPool*) {}
 void prewarm_program_shaders(const ShaderInfo* const*) {}
+bool diagnostic_device_shader_refused(const ShaderInfo*, std::string& error) { error.clear(); return false; }
+uint64_t diagnostic_device_shader_refusal_count() { return 0; }
 void program_bound(const ShaderInfo* const*) {}
 void mark_texture_cpu_dirty(Texture*) {}
 void texture_bound(Texture*) {}

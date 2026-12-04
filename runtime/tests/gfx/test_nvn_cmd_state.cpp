@@ -557,12 +557,8 @@ NXTEST(no_op_functions_record_nothing) {
     abi::proc<PFNNVNCOMMANDBUFFERSETTILEDCACHETILESIZEPROC>("nvnCommandBufferSetTiledCacheTileSize")(&r.cb, 32, 32);
     abi::proc<PFNNVNCOMMANDBUFFERSETCONSERVATIVERASTERDILATEPROC>("nvnCommandBufferSetConservativeRasterDilate")(&r.cb, 0.5f);
     abi::proc<PFNNVNCOMMANDBUFFERSETSUBPIXELPRECISIONBIASPROC>("nvnCommandBufferSetSubpixelPrecisionBias")(&r.cb, 8, 8);
-    const NVNseparateTextureHandle tex{0x12};
-    const NVNseparateSamplerHandle smp{0x34};
-    abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATETEXTUREPROC>("nvnCommandBufferBindSeparateTexture")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, tex);
-    abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATESAMPLERPROC>("nvnCommandBufferBindSeparateSampler")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, smp);
-    abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATETEXTURESPROC>("nvnCommandBufferBindSeparateTextures")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, 1, &tex);
-    abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATESAMPLERSPROC>("nvnCommandBufferBindSeparateSamplers")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, 1, &smp);
+    abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATETEXTURESPROC>("nvnCommandBufferBindSeparateTextures")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, 0, nullptr);
+    abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATESAMPLERSPROC>("nvnCommandBufferBindSeparateSamplers")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, 0, nullptr);
     const Ref<CmdList> list = r.end();
     expect_count(list, 0);
 }

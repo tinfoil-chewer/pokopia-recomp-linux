@@ -43,6 +43,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/kernel.h"
+#include "nxrt/log.h"
 #include "nxrt/tt.h"
 #include "services_internal.h"
 #include "timezone.h"
@@ -197,9 +198,14 @@ void ensure_hosts(State& s) {
     s.host_rule.assign(tz::kRuleSize, 0);
     s.utc_rule.assign(tz::kRuleSize, 0);
     tz::make_utc_rule(s.utc_rule.data());
+#ifdef _WIN32
     std::string name;
     tz::make_host_rule(s.host_rule.data(), &name);
     s.host_name = name.empty() ? std::string("UTC") : name;
+#else
+    s.host_rule = s.utc_rule;
+    s.host_name = "UTC";
+#endif
     s.hosts_ready = true;
 }
 const uint8_t* device_rule(State& s) {
@@ -272,12 +278,16 @@ void init_locked(State& s) {
     s.network_delta = 0;
     s.ephemeral_delta = 0;
     s.auto_correction = false;
+#ifdef _WIN32
     s.device_utc = ascii_lower(config_get_str("time", "zone", "host")) == "utc";
+#else
+    s.device_utc = true;
+#endif
     s.hosts_ready = false;
     s.host_name.clear();
     s.host_rule.clear();
     s.utc_rule.clear();
-    if (!s.shm) s.shm = std::make_unique<ServiceSharedMemory>(kShmSize, "time");
+    if (!s.shm) s.shm = std::make_unique<ServiceSharedMemory>(kShmSize, "time", 1);
     s.location_updated = steady_secs(s);
     if (uint8_t* b = shm_base(s)) {
         std::memset(b, 0, kShmSize);
@@ -365,7 +375,9 @@ std::shared_ptr<ipc::Service> make_clock(Clock kind, uint32_t perm) {
         s.add_cmd(4, "GetOperationEventReadableHandle", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
             State& st = state_locked();
-            rsp.out_copy.push_back(st.clock_event.new_handle());
+            const auto handle = st.clock_event.new_handle();
+            if (!handle) return kernel::kOutOfHandles;
+            rsp.out_copy.push_back(handle);
             return 0;
         });
     });
@@ -573,7 +585,10 @@ std::shared_ptr<ipc::Service> make_static(const char* name, uint32_t perm) {
         s.add_cmd(20, "GetSharedMemoryNativeHandle", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
             State& st = state_locked();
-            rsp.out_copy.push_back(st.shm->new_handle());
+            if (!st.shm->ok()) return kernel::kOutOfMemory;
+            const auto handle = st.shm->new_handle();
+            if (!handle) return kernel::kOutOfHandles;
+            rsp.out_copy.push_back(handle);
             return 0;
         });
         s.add_cmd(50, "SetStandardSteadyClockInternalOffset", [perm](ipc::Request& req, ipc::Response&) -> uint32_t {
@@ -627,6 +642,18 @@ std::shared_ptr<ipc::Service> make_static(const char* name, uint32_t perm) {
 }
 
 }  // namespace
+
+#ifndef _WIN32
+bool register_time_user_service() {
+    if (ascii_lower(config_get_str("time", "zone", "UTC")) != "utc") {
+        NXLOG_E("time", "POSIX time:u supports explicit UTC rules only; refusing configured timezone");
+        return false;
+    }
+    NXLOG_I("time", "time:u uses host UTC/monotonic clocks and UTC-only calendar rules");
+    add("time:u", [] { return make_static("time:u", 0); });
+    return true;
+}
+#endif
 
 // time:u gets no write rights; time:a the local and user clock and the time zone; time:s the network clock; time:r the steady clock.
 void register_time() {

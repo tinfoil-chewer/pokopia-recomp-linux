@@ -96,27 +96,28 @@ void nvnDeviceSetCheckpointMaxCallStacksDepth(NVNdevice*, int) {}
 
 void nvnDeviceGetInteger(const NVNdevice* device, NVNdeviceInfo info, int* out) {
     if (!out) return;
-    (void)device;   // the values do not depend on the device (the game asks before and after nvnDeviceInitialize)
+    (void)device;   // The game also queries before creating the guest NVNdevice.
+    int value = device_info_value(static_cast<int>(info));
     if (game::info().platform == game::Platform::Switch2) {
         // NVN2 (Switch 2 SDK 20.5, docs/nvn2_abi.md section 1): the values that differ from NVN1; the rest keep NVN1's numbering.
         switch (static_cast<int>(info)) {
-            case 0x00: *out = 231; return;          // API_MAJOR_VERSION
-            case 0x01: *out = 30; return;           // API_MINOR_VERSION
-            case 0x06: *out = 32; return;           // VERTEX_BUFFER_BINDINGS
-            case 0x0E: *out = 32; return;           // VERTEX_ATTRIBUTES
-            case 0x1A: *out = 0x4000; return;       // SHADER_SCRATCH_MEMORY_GRANULARITY
-            case 0x1C: case 0x1F: *out = 1024; return;
-            case 0x20: *out = 0x7FFFFFFF; return;   // MAX_COMPUTE_DISPATCH_WORK_GROUPS_X
-            case 0x2C: *out = 16; return;           // MAX_TEXTURE_LEVELS
-            case 0x2E: case 0x2F: *out = 201; return;   // GLSLC max/min supported GPU code major
-            case 0x30: *out = 17; return;           // GLSLC max supported GPU code minor
-            case 0x31: *out = 0; return;            // GLSLC min supported GPU code minor
-            case 0x4E: *out = 2048; return;         // SHADER_CODE_MEMORY_POOL_PADDING_SIZE
-            case 0x5A: *out = 0; return;            // SUPPORTS_DEBUG_LAYER
+            case 0x00: value = 231; break;          // API_MAJOR_VERSION
+            case 0x01: value = 30; break;           // API_MINOR_VERSION
+            case 0x06: value = 32; break;           // VERTEX_BUFFER_BINDINGS
+            case 0x0E: value = 32; break;           // VERTEX_ATTRIBUTES
+            case 0x1A: value = 0x4000; break;       // SHADER_SCRATCH_MEMORY_GRANULARITY
+            case 0x1C: case 0x1F: value = 1024; break;
+            case 0x20: value = 0x7FFFFFFF; break;   // MAX_COMPUTE_DISPATCH_WORK_GROUPS_X
+            case 0x2C: value = 16; break;           // MAX_TEXTURE_LEVELS
+            case 0x2E: case 0x2F: value = 201; break;   // GLSLC max/min supported GPU code major
+            case 0x30: value = 17; break;           // GLSLC max supported GPU code minor
+            case 0x31: value = 0; break;            // GLSLC min supported GPU code minor
+            case 0x4E: value = 2048; break;         // SHADER_CODE_MEMORY_POOL_PADDING_SIZE
+            case 0x5A: value = 0; break;            // SUPPORTS_DEBUG_LAYER
             default: break;
         }
     }
-    *out = device_info_value(static_cast<int>(info));
+    *out = be::gpu::device_info(static_cast<int>(info), value);
 }
 
 uint64_t nvnDeviceGetCurrentTimestampInNanoseconds(const NVNdevice* device) {
@@ -264,7 +265,7 @@ void nvnQueueFinish(NVNqueue* queue) {
 
 // Shared by nvnWindowAcquireTexture and nvnQueueAcquireTexture (the queue variant passes no sync object).
 NVNwindowAcquireTextureResult acquire_texture(be::Window* w, NVNsync* sync, int* index) {
-    if (!w) return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR;
+    if (!w || be::gpu::queue_error() != NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR) return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR;
     std::lock_guard<std::mutex> lk(w->lock);
     const int total = static_cast<int>(w->textures.size());
     const int n = (w->active > 0 && w->active < total) ? w->active : total;
@@ -295,8 +296,12 @@ NVNqueueAcquireTextureResult nvnQueueAcquireTexture(NVNqueue* queue, NVNwindow* 
     return static_cast<NVNqueueAcquireTextureResult>(acquire_texture(be::host_of<be::Window>(window), nullptr, index));
 }
 
-NVNqueueGetErrorResult nvnQueueGetError(NVNqueue*, NVNqueueErrorInfo*) {
-    return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
+NVNqueueGetErrorResult nvnQueueGetError(NVNqueue* queue, NVNqueueErrorInfo*) {
+    if (!be::host_of<be::Queue>(queue)) {
+        NXLOG_E(kTag, "nvnQueueGetError: invalid queue");
+        return NVN_QUEUE_GET_ERROR_RESULT_GPU_ERROR_UNKNOWN;
+    }
+    return be::gpu::queue_error();
 }
 
 size_t nvnQueueGetTotalCommandMemoryUsed(NVNqueue*) { return 0; }
@@ -314,7 +319,8 @@ void nvnQueueFenceSync(NVNqueue* queue, NVNsync* sync, NVNsyncCondition, int) {
 
 // One GPU queue, in order: a later command already waits for an earlier one, so there is nothing to do.
 NVNboolean nvnQueueWaitSync(NVNqueue* queue, const NVNsync* sync) {
-    return be::host_of<be::Queue>(queue) && be::host_of<be::Sync>(sync) ? 1 : 0;
+    return be::host_of<be::Queue>(queue) && be::host_of<be::Sync>(sync) &&
+        be::gpu::queue_error() == NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR ? 1 : 0;
 }
 
 // ---- sync ---------------------------------------------------------------------------------------------------------------
@@ -348,8 +354,9 @@ NVNsyncWaitResult nvnSyncWait(const NVNsync* sync, uint64_t timeout_ns) {
     if (!s || !s->armed.load()) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     const uint64_t serial = s->serial.load();
     if (serial == 0 || be::gpu::serial_done(serial)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-    return be::gpu::wait_serial(serial, timeout_ns) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED
-                                                    : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    if (be::gpu::wait_serial(serial, timeout_ns)) return NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED;
+    return be::gpu::queue_error() == NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR
+        ? NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED : NVN_SYNC_WAIT_RESULT_FAILED;
 }
 
 // ---- event --------------------------------------------------------------------------------------------------------------
@@ -384,15 +391,24 @@ void nvnEventFinalize(NVNevent* event) {
 uint32_t nvnEventGetValue(const NVNevent* event) {
     uint32_t* w = event_word(be::host_of<be::Event>(event));
     if (!w) return 0;
+#ifdef _WIN32
     return std::atomic_ref<uint32_t>(*w).load(std::memory_order_acquire);
+#else
+    return __atomic_load_n(w, __ATOMIC_ACQUIRE);
+#endif
 }
 
 void nvnEventSignal(NVNevent* event, NVNeventSignalMode mode, uint32_t value) {
     uint32_t* w = event_word(be::host_of<be::Event>(event));
     if (!w) return;
+#ifdef _WIN32
     std::atomic_ref<uint32_t> a(*w);
     if (mode == NVN_EVENT_SIGNAL_MODE_ADD) a.fetch_add(value, std::memory_order_release);
     else a.store(value, std::memory_order_release);
+#else
+    if (mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(w, value, __ATOMIC_RELEASE);
+    else __atomic_store_n(w, value, __ATOMIC_RELEASE);
+#endif
 }
 
 ptrdiff_t nvnEventGetMemoryOffset(const NVNevent* event) {

@@ -29,6 +29,8 @@
   <!-- Patched files: upstream path (relative to the shader project) and the patch that applies to it. -->
   <ItemGroup>
     <ShaderPatch Include="spirv-else-if.patch" File="CodeGen/Spirv/SpirvGenerator.cs" />
+    <ShaderPatch Include="spirv-fp64-capability.patch" File="CodeGen/Spirv/CodeGenContext.cs" />
+    <ShaderPatch Include="spirv-instruction-capabilities.patch" File="CodeGen/Spirv/Instructions.cs" />
     <ShaderPatch Include="spirv-fmz.patch" File="Instructions/InstEmitFloatArithmetic.cs" />
     <!-- PIXLD (S4d): PIXLD.MY_INDEX reads gl_SampleID, the other modes write 0 (was: not implemented, result undefined). -->
     <ShaderPatch Include="spirv-pixld-iovariable.patch" File="IntermediateRepresentation/IoVariable.cs" />
@@ -45,17 +47,8 @@
 
   <ItemGroup>
     <Compile Include="$(ShaderSrc)**/*.cs"
-             Exclude="$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;$(ShaderSrc)CodeGen/Spirv/SpirvGenerator.cs;$(ShaderSrc)Instructions/InstEmitFloatArithmetic.cs;$(ShaderSrc)IntermediateRepresentation/IoVariable.cs;$(ShaderSrc)CodeGen/Spirv/IoMap.cs;$(ShaderSrc)CodeGen/Glsl/Instructions/IoMap.cs;$(ShaderSrc)CodeGen/Spirv/Declarations.cs;$(ShaderSrc)Instructions/InstEmit.cs;$(ShaderSrc)Decoders/RegisterConsts.cs;$(ShaderSrc)StructuredIr/AstOptimizer.cs;$(ShaderSrc)Translation/Optimizations/GlobalToStorage.cs" />
-    <Compile Include="$(PatchedDir)CodeGen/Spirv/SpirvGenerator.cs" />
-    <Compile Include="$(PatchedDir)Instructions/InstEmitFloatArithmetic.cs" />
-    <Compile Include="$(PatchedDir)IntermediateRepresentation/IoVariable.cs" />
-    <Compile Include="$(PatchedDir)CodeGen/Spirv/IoMap.cs" />
-    <Compile Include="$(PatchedDir)CodeGen/Glsl/Instructions/IoMap.cs" />
-    <Compile Include="$(PatchedDir)CodeGen/Spirv/Declarations.cs" />
-    <Compile Include="$(PatchedDir)Instructions/InstEmit.cs" />
-    <Compile Include="$(PatchedDir)Decoders/RegisterConsts.cs" />
-    <Compile Include="$(PatchedDir)StructuredIr/AstOptimizer.cs" />
-    <Compile Include="$(PatchedDir)Translation/Optimizations/GlobalToStorage.cs" />
+             Exclude="@(ShaderPatch->'$(ShaderSrc)%(File)');$(ShaderSrc)bin/**;$(ShaderSrc)obj/**" />
+    <Compile Include="@(ShaderPatch->'$(PatchedDir)%(File)')" />
     <!-- Ampere front end: SassInst -> Ryujinx IR (partial InstEmit and translator internals, hence in this assembly). -->
     <Compile Include="$(MSBuildThisFileDirectory)../../ampere/frontend/*.cs" />
     <EmbeddedResource Include="$(ShaderSrc)CodeGen/Glsl/HelperFunctions/*.glsl"

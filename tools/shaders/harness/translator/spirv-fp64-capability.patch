@@ -1,0 +1,9 @@
+Declare Float64 only when the generator actually creates a double type.
+--- a/CodeGen/Spirv/CodeGenContext.cs
++++ b/CodeGen/Spirv/CodeGenContext.cs
+@@ -370,4 +370,5 @@
+         public Instruction TypeFP64()
+         {
++            AddCapability(Spv.Specification.Capability.Float64);
+             return TypeFloat(64);
+         }

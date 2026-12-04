@@ -11,8 +11,9 @@
 //     the list does. A guest object that is not one of ours is recorded as null.
 //   * Values are stored as given (enum values unchanged). Float and int rectangles are copied as they are.
 //   * Functions the replay does not need to reproduce are accepted and record nothing: shader scratch memory, program
-//     subroutines, tiled cache, viewport swizzles, separate texture and sampler handles, conservative raster dilate and
+//     subroutines, tiled cache, viewport swizzles, conservative raster dilate and
 //     subpixel precision bias.
+//   * Separate texture/sampler binds are unsupported and reported; only zero-count bulk calls are no-ops.
 //   * BindCoverageModulationTable has no fields of its own: its record carries a zero P_U32 payload and the 16 floats as blob.
 // The layouts of the state objects are not read here, so no smo-recomp file was consulted for this family.
 #include <algorithm>
@@ -344,10 +345,18 @@ void nvnCommandBufferSetProgramSubroutines(NVNcommandBuffer*, NVNprogram*, NVNsh
 void nvnCommandBufferSetTiledCacheAction(NVNcommandBuffer*, NVNtiledCacheAction) {}
 void nvnCommandBufferSetTiledCacheTileSize(NVNcommandBuffer*, int, int) {}
 // Separate texture and sampler handles: the thunk layer takes the 8-byte structs; nothing is recorded yet.
-void nvnCommandBufferBindSeparateTexture(NVNcommandBuffer*, NVNshaderStage, int, NVNseparateTextureHandle) {}
-void nvnCommandBufferBindSeparateSampler(NVNcommandBuffer*, NVNshaderStage, int, NVNseparateSamplerHandle) {}
-void nvnCommandBufferBindSeparateTextures(NVNcommandBuffer*, NVNshaderStage, int, int, const NVNseparateTextureHandle*) {}
-void nvnCommandBufferBindSeparateSamplers(NVNcommandBuffer*, NVNshaderStage, int, int, const NVNseparateSamplerHandle*) {}
+void nvnCommandBufferBindSeparateTexture(NVNcommandBuffer*, NVNshaderStage, int, NVNseparateTextureHandle) {
+    gpu::note_unsupported("nvnCommandBufferBindSeparateTexture");
+}
+void nvnCommandBufferBindSeparateSampler(NVNcommandBuffer*, NVNshaderStage, int, NVNseparateSamplerHandle) {
+    gpu::note_unsupported("nvnCommandBufferBindSeparateSampler");
+}
+void nvnCommandBufferBindSeparateTextures(NVNcommandBuffer*, NVNshaderStage, int, int count, const NVNseparateTextureHandle*) {
+    if (count != 0) gpu::note_unsupported("nvnCommandBufferBindSeparateTextures");
+}
+void nvnCommandBufferBindSeparateSamplers(NVNcommandBuffer*, NVNshaderStage, int, int count, const NVNseparateSamplerHandle*) {
+    if (count != 0) gpu::note_unsupported("nvnCommandBufferBindSeparateSamplers");
+}
 
 }  // namespace
 

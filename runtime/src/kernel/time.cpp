@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // System tick and high-resolution sleep. Pattern from smo-recomp runtime/os/os_threads.c sleep_ns and SuperMarioWonderRecomp kernel.cpp system_tick.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <chrono>
+#include <thread>
+#include "nxrt/lifecycle.h"
+#endif
 
 #include <string>
 
@@ -20,6 +26,7 @@ uint64_t tick_hz() {
 }
 
 uint64_t system_tick() {
+#ifdef _WIN32
     if (uint64_t vt; tt::virtual_tick(&vt)) return vt;      // deterministic mode: the virtual clock (test tooling)
     static const uint64_t freq = [] {
         LARGE_INTEGER f;
@@ -31,8 +38,15 @@ uint64_t system_tick() {
     const uint64_t v = static_cast<uint64_t>(c.QuadPart);
     const uint64_t hz = tick_hz();
     return (v / freq) * hz + (v % freq) * hz / freq;     // split so the multiplication cannot overflow
+#else
+    const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    const uint64_t hz = tick_hz();
+    return (ns / 1000000000ull) * hz + (ns % 1000000000ull) * hz / 1000000000ull;
+#endif
 }
 
+#ifdef _WIN32
 // SleepThread takes nanoseconds and the console timer is good to a few microseconds. Sleep() counts whole milliseconds on a
 // 1 ms or 15.6 ms grid, so the wait runs on a high-resolution waitable timer (100 ns units); Sleep() is only the fallback.
 // A zero or negative span yields, as on the console.
@@ -119,5 +133,35 @@ void sleep_ns(int64_t ns) {
         fn();
     }
 }
+#else
+void yield_host() { std::this_thread::yield(); }
+
+namespace {
+void sleep_once(int64_t ns) {
+    // No guest pointers or subsystem locks survive this wait. Nested/protected
+    // callers cannot become quiescent; blocked hooks run only after the resume gate.
+    const bool quiescent = lifecycle::begin_quiescent_wait();
+    std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+    if (quiescent) lifecycle::end_quiescent_wait();
+}
+}
+
+void sleep_ns(int64_t ns) {
+    if (ns <= 0) return yield_host();
+    constexpr int64_t kSlice = 10000000;
+    void (*fn)() = ns > kSlice ? detail::blocked_hook_here() : nullptr;
+    if (!fn) return sleep_once(ns);
+    const auto start = std::chrono::steady_clock::now();
+    // Subtract elapsed time instead of adding ns to an absolute deadline: the
+    // guest can request the full signed timer range without overflowing it.
+    for (int64_t remaining = ns; remaining > 0;
+         remaining = ns - std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now() - start).count()) {
+        if (remaining <= kSlice) return sleep_once(remaining);
+        sleep_once(kSlice);
+        fn();
+    }
+}
+#endif
 
 }  // namespace nxrt::kernel

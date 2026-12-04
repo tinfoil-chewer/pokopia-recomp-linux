@@ -4,7 +4,9 @@
 // to its subsystem: nx_site_inline / nx_site_midhook / nx_hook_entry in hooks.cpp, nx_catch_call in eh/catch_call.cpp, and the
 // registration of the lifted module tables (NxModule) in nxmodule.cpp.
 // Pattern from smo-recomp runtime/core/hostrt.c (host_import with in_import bookkeeping, stx_diag, guest_trap / guest_unimpl).
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cstdio>
 #include <mutex>
@@ -17,12 +19,14 @@
 #include "nxrt/nxmodule.h"
 #include "nxrt/svc.h"
 
+#ifdef _WIN32
 namespace nxrt {
 namespace {
 std::mutex g_sysreg_lock;
 std::set<uint32_t> g_sysregs_seen;
 }  // namespace
 }  // namespace nxrt
+#endif
 
 extern "C" {
 
@@ -53,13 +57,19 @@ void guest_trap(const char* what, uint64_t addr) { nxrt::trap(what, addr); }
 void guest_unimpl(uint64_t pc, uint32_t insn, const char* what) {
     NXLOG_E("guest", "UNTRANSLATED INSTRUCTION at 0x%llx: %08x (%s)", static_cast<unsigned long long>(pc), insn, what);
     nxrt::log_flush();
+#ifdef _WIN32
     RaiseException(0xE0000002, EXCEPTION_NONCONTINUABLE, 0, nullptr);
     TerminateProcess(GetCurrentProcess(), 3);
+#else
+    nxrt::trap("untranslated instruction", pc);
+#endif
 }
 
-void guest_svc(Ctx* c, uint32_t number) { nxrt::svc_dispatch(c, number, 0); }
+void guest_svc(Ctx* c, uint32_t number) {
+    nxrt::svc_dispatch(c, number, 0);
+}
 
-// System registers the lifter does not model inline: the generic timer counters are real (19.2 MHz system tick), other reads give 0, writes are ignored; each register is reported once.
+// Console-scaled generic timers are shared. Unknown registers retain Windows diagnostics and fail explicitly on POSIX.
 uint64_t guest_mrs(Ctx* c, uint32_t sysreg) {
     switch (sysreg) {                       // the generic timer: the SDK reads CNTPCT_EL0 33 times (nn::os::GetSystemTick and friends)
         case 0xdf00: return nxrt::kernel::tick_hz();                 // CNTFRQ_EL0: 19.2 MHz (Switch 1) or 31.25 MHz (Switch 2)
@@ -67,14 +77,25 @@ uint64_t guest_mrs(Ctx* c, uint32_t sysreg) {
         case 0xdf02: return nxrt::kernel::system_tick();            // CNTVCT_EL0
         default: break;
     }
+#ifdef _WIN32
     std::lock_guard<std::mutex> lk(nxrt::g_sysreg_lock);
     if (nxrt::g_sysregs_seen.insert(sysreg).second) NXLOG_W("guest", "MRS of system register 0x%04x (not modelled): returns 0 (in f_%llx)", sysreg, static_cast<unsigned long long>(c->fn));
     return 0;
+#else
+    (void)c;
+    nxrt::trap("system register read is unavailable in POSIX runtime core", sysreg);
+#endif
 }
 
 void guest_msr(Ctx* c, uint32_t sysreg, uint64_t value) {
+#ifdef _WIN32
     std::lock_guard<std::mutex> lk(nxrt::g_sysreg_lock);
     if (nxrt::g_sysregs_seen.insert(sysreg | 0x10000u).second) NXLOG_W("guest", "MSR to system register 0x%04x = 0x%llx (not modelled): ignored (in f_%llx)", sysreg, static_cast<unsigned long long>(value), static_cast<unsigned long long>(c->fn));
+#else
+    (void)c;
+    (void)value;
+    nxrt::trap("system register write is unavailable in POSIX runtime core", sysreg);
+#endif
 }
 
 // Called on every failed exclusive store; reports a loop that never succeeds.

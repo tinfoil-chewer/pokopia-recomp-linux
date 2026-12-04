@@ -407,6 +407,7 @@ std::vector<uint8_t> title_pixels_locked(State& s, const std::string& icon) {
 // ---- the sprite and its atlas ----
 // The game's NVNtexture reachable from the sprite record: a breadth-first walk over the pointers it holds (the runtime's header names it).
 uint64_t find_texture(uint64_t root) {
+    const auto selected = mem::layout();
     std::vector<uint64_t> todo{root}, seen;
     for (size_t i = 0; i < todo.size() && i < 256; ++i) {
         const uint64_t node = todo[i];
@@ -419,7 +420,8 @@ uint64_t find_texture(uint64_t root) {
                 if (gfx::guest_texture_info(reinterpret_cast<const void*>(node + off), &ti) && ti.bc7) return node + off;
             }
             const uint64_t p = rd<uint64_t>(node + off);
-            if (p >= 0x7000000000ull && p < 0x8000000000ull && (p & 7) == 0 && todo.size() < 512) todo.push_back(p);
+            if (((p >= 0x7000000000ull && p < mem::kGuestVaEnd) || selected.contains_managed(p)) &&
+                (p & 7) == 0 && todo.size() < 512) todo.push_back(p);
         }
     }
     return 0;

@@ -3,6 +3,8 @@
 # SHA256. The archives are cached in NXRT_DEPS_DIR (shared by checkouts and worktrees, survives a clean build); the
 # extracted sources and the SDL build live in the build directory. Licences and pins are listed in THIRD_PARTY_NOTICES.md and README.md.
 include(FetchContent)
+option(NXRT_GFX_WITH_SDL "Build the SDL windowing and PNG dependency" ON)
+option(NXRT_GFX_WITH_IMGUI "Build the desktop graphics overlay dependency" ON)
 set(NXRT_DEPS_DIR "$ENV{LOCALAPPDATA}/nxrt/deps" CACHE PATH "Where the pinned third-party sources are downloaded to")
 set(FETCHCONTENT_QUIET OFF)
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)   # extracted files take the time of extraction
@@ -54,7 +56,13 @@ set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
 set(SDL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
 set(SDL_DISABLE_INSTALL_DOCS ON CACHE BOOL "" FORCE)
 set(SDL_VENDOR_INFO "nxrt" CACHE STRING "" FORCE)
-FetchContent_MakeAvailable(sdl3 vulkan_headers volk vma imgui zstd)
+FetchContent_MakeAvailable(vulkan_headers volk vma zstd)
+if(NXRT_GFX_WITH_SDL)
+    FetchContent_MakeAvailable(sdl3)
+endif()
+if(NXRT_GFX_WITH_IMGUI)
+    FetchContent_MakeAvailable(imgui)
+endif()
 
 file(GLOB NXRT_ZSTD_SOURCES "${zstd_SOURCE_DIR}/lib/common/*.c" "${zstd_SOURCE_DIR}/lib/compress/*.c" "${zstd_SOURCE_DIR}/lib/decompress/*.c")
 add_library(nxrt_zstd STATIC ${NXRT_ZSTD_SOURCES})
@@ -65,7 +73,13 @@ set_target_properties(nxrt_zstd PROPERTIES C_STANDARD 11)
 # volk (loader) next to the Vulkan headers; the Vulkan headers come from the pin, not from the installed SDK.
 add_library(nxrt_volk STATIC "${volk_SOURCE_DIR}/volk.c")
 target_include_directories(nxrt_volk SYSTEM PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
-target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR)
+target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES)
+if(WIN32)
+    target_compile_definitions(nxrt_volk PUBLIC VK_USE_PLATFORM_WIN32_KHR)
+elseif(ANDROID)
+    target_compile_definitions(nxrt_volk PUBLIC VK_USE_PLATFORM_ANDROID_KHR)
+endif()
+target_link_libraries(nxrt_volk PUBLIC ${CMAKE_DL_LIBS})
 set_target_properties(nxrt_volk PROPERTIES C_STANDARD 11)
 
 # VMA is header only; one translation unit in src/gfx defines VMA_IMPLEMENTATION.
@@ -73,9 +87,11 @@ add_library(nxrt_vma INTERFACE)
 target_include_directories(nxrt_vma SYSTEM INTERFACE "${vma_SOURCE_DIR}/include")
 
 # Dear ImGui core + its Vulkan backend (the platform side is fed from the nxrt input queue, so no SDL backend).
+if(NXRT_GFX_WITH_IMGUI)
 add_library(nxrt_imgui STATIC
     "${imgui_SOURCE_DIR}/imgui.cpp" "${imgui_SOURCE_DIR}/imgui_draw.cpp" "${imgui_SOURCE_DIR}/imgui_tables.cpp"
     "${imgui_SOURCE_DIR}/imgui_widgets.cpp" "${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp")
 target_include_directories(nxrt_imgui SYSTEM PUBLIC "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
 target_compile_definitions(nxrt_imgui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
 target_link_libraries(nxrt_imgui PUBLIC nxrt_volk)
+endif()

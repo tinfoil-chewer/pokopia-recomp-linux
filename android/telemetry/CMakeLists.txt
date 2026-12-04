@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+add_library(nxrt_android_telemetry STATIC memory_telemetry.cpp)
+target_include_directories(nxrt_android_telemetry PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../../runtime/include")
+target_link_libraries(nxrt_android_telemetry PUBLIC nxrt_android_graphics)
+target_compile_options(nxrt_android_telemetry PRIVATE -Wall -Wextra)
+if(NOT ANDROID)
+  add_executable(pokopia_memory_telemetry_tests memory_telemetry_tests.cpp)
+  target_include_directories(pokopia_memory_telemetry_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../runtime/src/gfx/nvn")
+  target_link_libraries(pokopia_memory_telemetry_tests PRIVATE nxrt_android_telemetry)
+  add_test(NAME android_memory_telemetry COMMAND pokopia_memory_telemetry_tests)
+endif()

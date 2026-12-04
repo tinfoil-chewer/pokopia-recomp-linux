@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // RomFS image builder (services/fs_romfs). The images are checked by a small parser written in this file from the RomFS layout
 // (header, directory and file entries with their child and sibling chains, the two hash tables), not by the builder's own code.
-// Only the public RomfsImage interface is used. Host trees are created under the temp directory and removed at the end.
+// Only the public RomfsImage interface is used. Synthetic host trees are created in the working directory and removed at the end.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#if !defined(_WIN32) && !defined(_FILE_OFFSET_BITS)
+#define _FILE_OFFSET_BITS 64
+#endif
+#ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -71,23 +80,32 @@ std::string utf8(const std::filesystem::path& p) {
 
 // Host paths of 240 characters or more get the extended-length prefix.
 std::filesystem::path long_path(const std::filesystem::path& p) {
+#ifdef _WIN32
     const std::wstring w = p.wstring();
     if (w.size() < 240 || w.compare(0, 4, L"\\\\?\\") == 0) return p;
     if (w.compare(0, 2, L"\\\\") == 0) return std::filesystem::path(L"\\\\?\\UNC\\" + w.substr(2));
     return std::filesystem::path(L"\\\\?\\" + w);
+#else
+    return p;
+#endif
 }
 
-// The temp folder for one test, always in extended-length form so that 255-character names fit.
+// Windows uses extended-length form so that 255-character names fit.
 struct TempTree {
     std::filesystem::path root;
     TempTree() {
         static std::atomic<unsigned> seq{0};
         std::error_code ec;
-        std::wstring base = std::filesystem::temp_directory_path(ec).wstring();
-        while (!base.empty() && base.back() == L'\\') base.pop_back();   // the temp path ends with a separator
-        root = std::filesystem::path(L"\\\\?\\" + base + L"\\nxrt_romfs_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
-                                     std::to_wstring(seq++));
-        std::filesystem::create_directories(root, ec);
+#ifdef _WIN32
+        const auto pid = GetCurrentProcessId();
+#else
+        const auto pid = getpid();
+#endif
+        do {
+            root = long_path(std::filesystem::current_path() /
+                             ("nxrt_romfs_" + std::to_string(pid) + "_" + std::to_string(seq++)));
+        } while (!std::filesystem::create_directory(root, ec) && !ec);
+        CHECK_MSG(!ec, "cannot create synthetic fixture: " + ec.message());
     }
     ~TempTree() {
         std::error_code ec;
@@ -610,6 +628,8 @@ NXTEST(romfs_file_over_4gib) {
     TempTree t;
     const uint64_t kBig = 5ull << 30;
     const auto big = t.root / "a_big.bin";
+    const std::vector<uint8_t> marker = pattern(64, 99);
+#ifdef _WIN32
     HANDLE h = CreateFileW(big.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         nxtest::skip("cannot create the 5 GiB test file");
@@ -627,13 +647,22 @@ NXTEST(romfs_file_over_4gib) {
         return;
     }
     // markers around the 4 GiB point of the file: image offset 0x100000000 is file offset 0xFFFFFE00
-    const std::vector<uint8_t> marker = pattern(64, 99);
     LARGE_INTEGER at{};
-    at.QuadPart = 0xFFFFFF00ll;
+    at.QuadPart = 0x100000100ll;
     DWORD wrote = 0;
     bool ok = SetFilePointerEx(h, at, nullptr, FILE_BEGIN) && WriteFile(h, marker.data(), 64, &wrote, nullptr) && wrote == 64;
     CloseHandle(h);
     CHECK(ok);
+#else
+    const int fd = open(big.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    REQUIRE(fd >= 0);
+    const bool sized = ftruncate(fd, static_cast<off_t>(kBig)) == 0;
+    const bool wrote = sized && pwrite(fd, marker.data(), marker.size(), static_cast<off_t>(0x100000100ull)) ==
+                                   static_cast<ssize_t>(marker.size());
+    close(fd);
+    REQUIRE(sized);
+    REQUIRE(wrote);
+#endif
     const std::vector<uint8_t> after = pattern(4100, 5);
     {
         std::ofstream f(t.root / "z_after.bin", std::ios::binary);
@@ -664,7 +693,7 @@ NXTEST(romfs_file_over_4gib) {
     CHECK(host.gcount() == static_cast<std::streamsize>(want.size()));
     CHECK(got == want);
     // the marker written just above 4 GiB lies inside that window
-    CHECK(std::memcmp(got.data() + (0x100000100ull - win_img), marker.data(), marker.size()) == 0);
+    CHECK(std::memcmp(got.data() + (0x100000300ull - win_img), marker.data(), marker.size()) == 0);
 
     // the end of the big file runs straight into the next file: 8 zero bytes, then the next file's data
     std::vector<uint8_t> seam(8 + after.size());
@@ -711,3 +740,127 @@ NXTEST(romfs_concurrent_reads_identical) {
     for (std::thread& th : threads) th.join();
     CHECK_EQ(bad.load(), 0);
 }
+
+NXTEST(romfs_vanished_and_shrunken_sources_fail) {
+    TempTree t;
+    const std::vector<Item> items{{"/vanished", false, pattern(100, 1)}, {"/shrunk", false, pattern(100, 2)}};
+    write_host(t.root, items);
+    RomfsImage img;
+    REQUIRE(build_from(t.root, img));
+    uint64_t gone = 0, shrunk = 0;
+    REQUIRE(img.file_extent("/vanished", &gone, nullptr));
+    REQUIRE(img.file_extent("/shrunk", &shrunk, nullptr));
+    uint8_t bytes[100]{};
+    REQUIRE(img.read(shrunk, bytes, sizeof bytes));  // exercise a cached descriptor after truncation
+    REQUIRE(std::filesystem::remove(t.root / "vanished"));
+    std::filesystem::resize_file(t.root / "shrunk", 3);
+    CHECK(!img.read(gone, bytes, sizeof bytes));
+    CHECK(!img.read(shrunk, bytes, sizeof bytes));  // short read followed by EOF must not become zero padding
+    CHECK(!img.read(shrunk + 99, bytes, 1));
+}
+
+#ifndef _WIN32
+#ifdef O_PATH
+NXTEST(romfs_posix_traverses_search_only_ancestors_without_listing_them) {
+    if (geteuid() == 0) {
+        nxtest::skip("requires an unprivileged user for directory permissions");
+        return;
+    }
+    TempTree t;
+    const auto data = pattern(64, 7);
+    write_host(t.root, {{"/private/value", false, data}});
+    struct RestorePermissions {
+        std::filesystem::path path;
+        ~RestorePermissions() { chmod(path.c_str(), 0700); }
+    } restore{t.root};
+    REQUIRE(chmod(t.root.c_str(), 0100) == 0);
+    RomfsImage img;
+    REQUIRE(build_from(t.root / "private", img));
+    uint64_t offset = 0;
+    REQUIRE(img.file_extent("/value", &offset, nullptr));
+    std::vector<uint8_t> got(data.size());
+    REQUIRE(img.read(offset, got.data(), got.size()));
+    CHECK(got == data);
+}
+#endif
+
+NXTEST(romfs_posix_rejects_symlinks_and_special_files) {
+    TempTree t;
+    TempTree outside;
+    write_host(outside.root, {{"/value", false, pattern(32, 99)}});
+    std::filesystem::create_directory(t.root / "source");
+    const auto source = t.root / "source";
+    RomfsImage img;
+    std::string err;
+    auto rejected = [&](const std::filesystem::path& path) {
+        err.clear();
+        CHECK(!img.build(utf8(path), &err));
+        CHECK(!img.built());
+        CHECK(!err.empty());
+    };
+    std::filesystem::create_directory_symlink(outside.root, t.root / "alias");
+    rejected(t.root / "alias");
+    rejected(t.root / "alias" / ".");  // reject symlink ancestors, not just the final root component
+    rejected(source / "..");
+    const std::string nul = utf8(source) + std::string("\0ignored", 8);
+    CHECK(!img.build(nul, &err));
+    std::filesystem::create_symlink(outside.root / "value", source / "link");
+    rejected(source);
+    std::filesystem::remove(source / "link");
+    std::filesystem::create_directory_symlink(outside.root, source / "link");
+    rejected(source);
+    std::filesystem::remove(source / "link");
+    REQUIRE(mkfifo((source / "fifo").c_str(), 0600) == 0);
+    rejected(source);
+}
+
+NXTEST(romfs_posix_cached_paths_cannot_escape_root) {
+    TempTree t;
+    TempTree outside;
+    const auto data = pattern(64, 1);
+    write_host(outside.root, {{"/value", false, pattern(64, 99)}});
+    std::vector<Item> items{{"/dir/value", false, data}, {"/final", false, data}};
+    for (unsigned i = 0; i < 20; ++i) items.push_back({"/evict" + std::to_string(i), false, data});
+    write_host(t.root, items);
+    RomfsImage img;
+    REQUIRE(build_from(t.root, img));
+    uint64_t off = 0, final = 0;
+    REQUIRE(img.file_extent("/dir/value", &off, nullptr));
+    REQUIRE(img.file_extent("/final", &final, nullptr));
+    std::vector<uint8_t> got(data.size());
+    REQUIRE(img.read(off, got.data(), got.size()));  // pin an authorized handle
+    std::filesystem::rename(t.root / "dir", t.root / "original");
+    std::filesystem::create_directory_symlink(outside.root, t.root / "dir");
+    REQUIRE(img.read(off, got.data(), got.size()));
+    CHECK(got == data);  // an already cached handle remains safe and never follows the replacement link
+    for (unsigned i = 0; i < 20; ++i) {
+        uint64_t evict = 0;
+        REQUIRE(img.file_extent("/evict" + std::to_string(i), &evict, nullptr));
+        REQUIRE(img.read(evict, got.data(), got.size()));
+    }
+    CHECK(!img.read(off, got.data(), got.size()));  // reopening an evicted relative path must reject the intermediate link
+    std::filesystem::remove(t.root / "final");
+    std::filesystem::create_symlink(outside.root / "value", t.root / "final");
+    CHECK(!img.read(final, got.data(), got.size()));
+    std::filesystem::remove(t.root / "final");
+    REQUIRE(mkfifo((t.root / "final").c_str(), 0600) == 0);
+    CHECK(!img.read(final, got.data(), got.size()));
+}
+
+NXTEST(romfs_posix_root_descriptor_survives_path_replacement) {
+    TempTree t;
+    TempTree outside;
+    const auto data = pattern(64, 1);
+    write_host(t.root, {{"/source/value", false, data}});
+    write_host(outside.root, {{"/value", false, pattern(64, 99)}});
+    RomfsImage img;
+    REQUIRE(build_from(t.root / "source", img));
+    std::filesystem::rename(t.root / "source", t.root / "original");
+    std::filesystem::create_directory_symlink(outside.root, t.root / "source");
+    uint64_t off = 0;
+    REQUIRE(img.file_extent("/value", &off, nullptr));
+    std::vector<uint8_t> got(data.size());
+    REQUIRE(img.read(off, got.data(), got.size()));
+    CHECK(got == data);
+}
+#endif

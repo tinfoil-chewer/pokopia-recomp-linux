@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// NVN front-end shell: the generated table, nvnBootstrapLoader / nvnDeviceGetProcAddress for every entry point, the logging
-// stubs (name, decoded arguments, caller), replacing a stub by an implementation, the object size table.
+// NVN front-end shell: lookup availability, fail-closed POSIX handlers, legacy Windows stubs and implementation registration.
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +8,16 @@
 #include <set>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#endif
 
 #include "nxrt/dispatch.h"
 #include "nxrt/log.h"
@@ -122,12 +131,19 @@ NXTEST(table_matches_the_reference_header) {
 
 NXTEST(bootstrap_loader_answers_every_entry_point) {
     nvn::install();
+    LogCapture capture;
     size_t bad = 0;
     for (size_t i = 0; i < nvn::entry_count(); ++i) {
         const char* name = nvn::entry_at(i).name;
         const uint64_t a = bootstrap(name);
         const uint64_t b = device_get_proc(name);
-        const bool ok = a != 0 && hle_is_thunk(a) && hle_name_at(a) && std::strcmp(hle_name_at(a), name) == 0 && a == b;
+#ifdef _WIN32
+        const bool available = true;
+#else
+        const bool available = nvn::is_implemented(name);
+#endif
+        const bool ok = available ? a != 0 && hle_is_thunk(a) && hle_name_at(a) && std::strcmp(hle_name_at(a), name) == 0 && a == b
+                                  : a == 0 && b == 0;
         if (!ok) {
             std::printf("    BAD %s: bootstrap=0x%llx devproc=0x%llx\n", name, static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
             ++bad;
@@ -139,6 +155,7 @@ NXTEST(bootstrap_loader_answers_every_entry_point) {
     CHECK_EQ(bootstrap(""), 0ull);
 }
 
+#ifdef _WIN32
 NXTEST(stub_logs_name_arguments_and_caller) {
     nvn::install();
     nvn::reset_counters();
@@ -200,6 +217,7 @@ NXTEST(stub_goes_quiet_after_the_first_calls_but_keeps_counting) {
     std::printf("    50 calls logged %zu lines at the default level\n", info_lines);
     CHECK_EQ(info_lines, 3u);   // [nvn] log_first_calls = 3
 }
+#endif
 
 NXTEST(unknown_names_follow_the_policy) {
     nvn::install();
@@ -209,6 +227,7 @@ NXTEST(unknown_names_follow_the_policy) {
     nvn::set_unknown_policy(nvn::UnknownPolicy::Stub);
     LogCapture cap;
     const uint64_t a = bootstrap("nvnSomethingFromANewerDriver");
+#ifdef _WIN32
     CHECK(a != 0);
     CHECK(cap.has("UNKNOWN NVN PROC", "nvnSomethingFromANewerDriver"));
     ::Ctx c{};
@@ -219,11 +238,45 @@ NXTEST(unknown_names_follow_the_policy) {
     CHECK(cap.has("UNKNOWN NVN PROC", "caller=0x7100000500"));
     CHECK_EQ(bootstrap("notAnNvnName"), 0ull);   // not an nvn name: null whatever the policy
     nvn::set_unknown_policy(nvn::UnknownPolicy::Stub);
+#else
+    CHECK_EQ(a, 0ull);
+    CHECK_EQ(device_get_proc("nvnSomethingFromANewerDriver"), 0ull);
+    CHECK_EQ(bootstrap("nvnTextureBuilderSetSize2D"), 0ull);
+    CHECK_EQ(device_get_proc("nvnTextureBuilderSetSize2D"), 0ull);
+    CHECK(cap.has("nvnSomethingFromANewerDriver", "answering null"));
+    CHECK(cap.has("nvnTextureBuilderSetSize2D", "not implemented"));
+    CHECK_EQ(nvn::stub_calls_total(), 0ull);
+#endif
 }
 
 namespace {
 void impl_get_integer(::Ctx* c) { c->x[0] = 42; }
 }  // namespace
+
+#ifndef _WIN32
+NXTEST(direct_unimplemented_thunk_traps_instead_of_returning_success) {
+    nvn::install();
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        const rlimit no_core{0, 0};
+        if (setrlimit(RLIMIT_CORE, &no_core) != 0) _exit(90);
+#ifdef __linux__
+        if (prctl(PR_SET_DUMPABLE, 0) != 0) _exit(90);
+#endif
+        ::Ctx c{};
+        c.x[30] = 0x7100000504;
+        call_thunk(&c, hle_address("nvnTextureBuilderSetSize2D"));
+        _exit(91);
+    }
+    int status = 0;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    REQUIRE(waited == child);
+    CHECK(WIFSIGNALED(status));
+    if (WIFSIGNALED(status)) CHECK_EQ(WTERMSIG(status), SIGABRT);
+}
+#endif
 
 NXTEST(register_impl_replaces_the_stub) {
     nvn::install();
@@ -240,6 +293,18 @@ NXTEST(register_impl_replaces_the_stub) {
     call_thunk(&c, a);
     CHECK_EQ(c.x[0], 42ull);
     CHECK_EQ(nvn::entry_calls(static_cast<size_t>(nvn::entry_index("nvnDeviceGetInteger"))), 0ull);   // the stub counter is not touched
+}
+
+NXTEST(registered_extra_implementation_resolves_through_both_loaders) {
+    nvn::install();
+    REQUIRE(nvn::register_extra_impl("nvnAssetFreeImplementedExtra", impl_get_integer));
+    const auto address = bootstrap("nvnAssetFreeImplementedExtra");
+    REQUIRE(address != 0);
+    CHECK_EQ(device_get_proc("nvnAssetFreeImplementedExtra"), address);
+    ::Ctx c{};
+    c.x[30] = 0x7100000604;
+    call_thunk(&c, address);
+    CHECK_EQ(c.x[0], 42ull);
 }
 
 NXTEST(object_sizes) {

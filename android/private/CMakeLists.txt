@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+cmake_minimum_required(VERSION 3.25)
+project(pokopia_external_apk LANGUAGES C CXX)
+if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
+  message(FATAL_ERROR "External APK packaging requires the ARM64 Android NDK toolchain")
+endif()
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT EXISTS "${NXRT_EXTERNAL_CONFIG}/modules.cmake")
+  message(FATAL_ERROR "Use build_apk.py with an explicit validated external manifest")
+endif()
+include(../../recomp/cmake/NxRecomp.cmake)
+add_subdirectory(../graphics graphics EXCLUDE_FROM_ALL)
+if(NOT TARGET nxrt_window_mailbox)
+  add_subdirectory(window)
+endif()
+add_subdirectory(../input input EXCLUDE_FROM_ALL)
+add_subdirectory(../audio audio EXCLUDE_FROM_ALL)
+add_library(nxrt_external_contract INTERFACE)
+target_include_directories(nxrt_external_contract INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(nxrt_external_contract INTERFACE
+  nxrt_android_core nxrt_android_window_handoff nxrt_android_telemetry)
+include("${NXRT_EXTERNAL_CONFIG}/modules.cmake")
+if(NOT TARGET nxrt_external_embedding)
+  message(FATAL_ERROR "External CMake must define OBJECT target nxrt_external_embedding; no default launcher exists")
+endif()
+get_target_property(embedding_type nxrt_external_embedding TYPE)
+if(NOT embedding_type STREQUAL "OBJECT_LIBRARY")
+  message(FATAL_ERROR "nxrt_external_embedding must be an OBJECT library")
+endif()
+add_library(pokopia_external SHARED bridge.cpp "${NXRT_EXTERNAL_CONFIG}/modules.cpp"
+  $<TARGET_OBJECTS:nxrt_android_input_jni>)
+target_link_libraries(pokopia_external PRIVATE nxrt_external_contract nxrt_external_embedding
+  "$<LINK_LIBRARY:WHOLE_ARCHIVE,private_main,private_sdk,private_subsdk0,private_rtld>"
+  nxrt_android_nvn nxrt_android_input
+  "$<LINK_GROUP:RESCAN,nxrt_android_audio,nxrt_android_core>" android log)
+set_property(TARGET pokopia_external PROPERTY LINK_LIBRARY_OVERRIDE
+  "WHOLE_ARCHIVE,nxrt_android_nvn,nxrt_android_graphics,nxrt_android_input")
+target_compile_options(pokopia_external PRIVATE -Wall -Wextra -Werror)
+target_link_options(pokopia_external PRIVATE "-Wl,--no-undefined" "-Wl,-z,max-page-size=16384")

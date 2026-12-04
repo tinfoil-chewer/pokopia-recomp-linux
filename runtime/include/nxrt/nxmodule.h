@@ -46,7 +46,8 @@ struct RegResult {
 };
 
 // `image` is the mapped ELF (functions outside it are rejected), or null to trust the descriptor's own [base, text_end) range.
-RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_version);
+RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_version, uint32_t lifecycle_version = 0);
+bool nxmodules_require_lifecycle(); // every registered module must carry lifecycle version 1; future loads enforce it too
 #define NXRT_REGISTER_NXMODULE(image, nxmod) ::nxrt::nxmodule_register((image), &(nxmod), NXRECOMP_ABI_VERSION)
 
 const NxModule* nxmodule_by_index(uint32_t index);

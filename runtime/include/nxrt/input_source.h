@@ -50,6 +50,7 @@ struct NpadInput {
     StickValue left, right;
     SixAxisSample six_axis;
     uint32_t color_body = 0xFF323232, color_buttons = 0xFFFFFFFF;   // 0xAABBGGRR as the service stores them (dark grey body, white buttons)
+    bool six_axis_connected = true;                    // legacy sources provide a stationary sample; sensor-less hosts opt out
 };
 
 struct TouchFinger {
@@ -84,9 +85,13 @@ struct InputSnapshot {
     bool keyboard_connected = false;
 };
 
+enum class HidServicePolicy : uint8_t { Legacy, FullKeyOnly };
+
 class InputSource {
 public:
     virtual ~InputSource() = default;
+    // Restricted backends must not inherit success-shaped legacy hardware stubs.
+    virtual HidServicePolicy service_policy() const { return HidServicePolicy::Legacy; }
     // Fills `out` with the current state. Called from the service's sampling thread; must be cheap and thread safe.
     virtual void poll(InputSnapshot& out) = 0;
 };

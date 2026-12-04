@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// NVN front-end shell (declarations in include/nxrt/nvn.h): nvnBootstrapLoader / nvnDeviceGetProcAddress and a logging stub for
-// every entry point of the generated table. The stub/logging layout follows the idea in smo-recomp runtime/gfx/nvn_stub.c
+// NVN front-end shell (declarations in include/nxrt/nvn.h): bootstrap/proc lookup with fail-closed POSIX placeholders.
+// The legacy Windows stub/logging layout follows the idea in smo-recomp runtime/gfx/nvn_stub.c
 // (log the first calls with x0..x3 and the caller, count the rest); the argument decoding by signature class is new.
 #include "nxrt/nvn.h"
 
@@ -59,6 +59,7 @@ const std::unordered_map<std::string, int>& index_map() {
     return m;
 }
 
+#ifdef _WIN32
 int64_t log_first_calls() {
     static const int64_t n = config_get_int("nvn", "log_first_calls", 3);
     return n;
@@ -73,6 +74,7 @@ UnknownPolicy unknown_policy() {
     }
     return static_cast<UnknownPolicy>(p);
 }
+#endif
 
 unsigned long long u64(uint64_t v) { return static_cast<unsigned long long>(v); }
 
@@ -90,6 +92,11 @@ void stub_handler(::Ctx* c) {
         n = ++g_unknown_by_name[name ? name : "?"];
     }
     const uint64_t caller = lr(c) - 4;   // lr is the return address: the BLR is the instruction before it
+#ifndef _WIN32
+    NXLOG_E(kTag, "UNSUPPORTED NVN PROC %s invoked, caller=0x%llx, call #%llu; refusing to return a fabricated result",
+            name ? name : "?", u64(caller), u64(n));
+    trap("unsupported NVN entrypoint", caller);
+#else
     if (static_cast<int64_t>(n) <= log_first_calls()) {
         if (idx >= 0) {
             const Entry& e = g_entries[idx];
@@ -104,6 +111,7 @@ void stub_handler(::Ctx* c) {
     reg(c, 0) = 0;
     c->v[0].d[0] = 0;
     c->v[0].d[1] = 0;
+#endif
 }
 
 // void* nvnBootstrapLoader(const char* name)
@@ -162,15 +170,34 @@ void install() {
     g_impl[entry_index("nvnBootstrapLoader")] = true;
     g_impl[entry_index("nvnDeviceGetProcAddress")] = true;
     g_installed.store(true);
+#ifdef _WIN32
     NXLOG_I(kTag, "NVN shell installed: %zu entry points (2 implemented, %zu logging stubs), %zu object sizes", kEntryCount, kEntryCount - 2, kStructCount);
+#else
+    NXLOG_I(kTag, "NVN shell installed: %zu entry points (2 implemented, %zu fail-closed handlers), %zu object sizes", kEntryCount, kEntryCount - 2, kStructCount);
+#endif
 }
 
-void set_unknown_policy(UnknownPolicy p) { g_unknown_policy.store(static_cast<int>(p)); }
+void set_unknown_policy(UnknownPolicy p) {
+#ifndef _WIN32
+    if (p == UnknownPolicy::Stub) NXLOG_W(kTag, "POSIX NVN does not permit unknown logging stubs; retaining null policy");
+    p = UnknownPolicy::Null;
+#endif
+    g_unknown_policy.store(static_cast<int>(p));
+}
 
 uint64_t proc_address(const char* name) {
     if (!name || !*name) return 0;
     if (!g_installed.load()) install();
-    if (entry_index(name) >= 0) return hle_address(name);
+    const int idx = entry_index(name);
+    if (idx >= 0) {
+#ifndef _WIN32
+        if (!g_impl[idx].load()) {
+            NXLOG_E(kTag, "UNSUPPORTED NVN PROC requested: %s (known, not implemented); answering null", name);
+            return 0;
+        }
+#endif
+        return hle_address(name);
+    }
     {
         HleFn fn = nullptr;
         {
@@ -180,10 +207,12 @@ uint64_t proc_address(const char* name) {
         }
         if (fn) return hle_register(name, fn);
     }
+#ifdef _WIN32
     if (std::strncmp(name, "nvn", 3) == 0 && unknown_policy() == UnknownPolicy::Stub) {
         NXLOG_W(kTag, "UNKNOWN NVN PROC requested by name: %s (not in the table): handing out a logging stub", name);
         return hle_register(name, stub_handler);
     }
+#endif
     NXLOG_W(kTag, "NVN proc %s requested: not in the table, answering null", name);
     return 0;
 }

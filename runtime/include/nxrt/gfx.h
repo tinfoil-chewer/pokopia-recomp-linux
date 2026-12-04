@@ -109,17 +109,21 @@ struct DeviceFeatures {
     bool sampler_anisotropy = false, independent_blend = false, depth_clamp = false, fill_mode_non_solid = false;
     bool timeline_semaphore = false, dynamic_rendering = false, synchronization2 = false;
     // Enabled for the NVN back end (everything the GPU offers is enabled; these flags say what is there).
-    bool geometry_shader = false, shader_float64 = false, shader_int64 = false, dual_src_blend = false, logic_op = false;
+    bool geometry_shader = false, tessellation_shader = false, shader_float64 = false, shader_int64 = false, dual_src_blend = false, logic_op = false;
     bool multi_viewport = false, depth_bounds = false, depth_bias_clamp = false, wide_lines = false, large_points = false;
     bool image_cube_array = false, shader_draw_parameters = false, sampler_mirror_clamp_to_edge = false;
     bool descriptor_indexing = false, host_query_reset = false;
     bool fragment_shader_interlock = false, depth_clip_control = false, depth_clip_enable = false, custom_border_color = false;
+    bool fragment_shader_sample_interlock = false, fragment_shader_shading_rate_interlock = false;
+    bool raster_order_color_attachment_access = false;
+    bool dynamic_rendering_local_read = false;
     bool extended_dynamic_state3 = false, vertex_input_dynamic_state = false;
     bool graphics_pipeline_library = false;   // VK_EXT_graphics_pipeline_library (pipelines linked from separately compiled parts, S24)
     bool external_memory_host = false, push_descriptor = false;
     bool dynamic_rendering_unused_attachments = false;
     bool transform_feedback = false, transform_feedback_queries = false;   // VK_EXT_transform_feedback (the feedback queries: transformFeedbackQueries)
     bool index_type_uint8 = false;        // VK_EXT/KHR_index_type_uint8 (8-bit index buffers, indexTypeUint8)
+    bool maintenance5 = false;            // VK_KHR_maintenance5, including its optional format enums
     bool debug_labels = false;            // VK_EXT_debug_utils is enabled on the instance (command buffer labels)
     bool occlusion_query = false, occlusion_query_precise = false, pipeline_statistics_query = false;
     bool sparse_binding = false, sparse_residency_image2d = false, sparse_residency_image3d = false, sparse_residency_aliased = false;
@@ -134,12 +138,27 @@ struct DeviceFeatures {
 struct DeviceLimitsExt {
     uint64_t min_imported_host_alignment = 0;   // VK_EXT_external_memory_host (0: not available)
     uint64_t max_buffer_size = 0;
-    uint32_t subgroup_size = 0, subgroup_ops = 0;
+    uint32_t subgroup_size = 0, subgroup_ops = 0, subgroup_stages = 0;
     // VK_EXT_subgroup_size_control (Vulkan 1.3): the range a pipeline stage may ask for, and the stages that may ask
     uint32_t min_subgroup_size = 0, max_subgroup_size = 0, required_subgroup_stages = 0;
     bool subgroup_size_control = false;
     uint32_t max_memory_allocation_count = 0;
+    uint32_t max_transform_feedback_buffers = 0;
 };
+
+struct DeviceLossListener;
+using DeviceLossSubscription = std::shared_ptr<const DeviceLossListener>;
+
+// Tight logical pixels/blocks, NOT Vulkan allocations or independent RAM totals.
+struct DecodedTextureMemory {
+    bool available = true;
+    uint64_t images = 0, source_bytes = 0, output_bytes = 0, output_high_water = 0;
+    // Output buffers while CPU preparation is executing; excludes retained results,
+    // source untile buffers, codec scratch, staging, and driver allocations.
+    uint64_t cpu_working_bytes = 0, cpu_working_high_water = 0, cpu_output_cumulative = 0;
+};
+// Thread-safe value snapshot; provided by the NVN backend, no live object pointers.
+DecodedTextureMemory decoded_texture_memory_stats();
 
 class Device {
 public:
@@ -157,8 +176,8 @@ public:
     uint32_t queue_family() const { return queue_family_; }
     std::mutex& queue_mutex() { return queue_mutex_; }              // hold while calling vkQueueSubmit / vkQueuePresentKHR
     VmaAllocator allocator() const { return vma_; }
-    VkSurfaceKHR surface() const { return surface_; }              // null when headless
-    bool headless() const { return surface_ == VK_NULL_HANDLE; }
+    VkSurfaceKHR surface() const { return surface_; }              // also null while windowed presentation is suspended
+    bool headless() const { return headless_; }
     const VkPhysicalDeviceProperties& properties() const { return props_; }
     const DeviceFeatures& features() const { return features_; }
     const DeviceLimitsExt& limits_ext() const { return limits_; }
@@ -168,6 +187,13 @@ public:
     float timestamp_period_ns() const { return props_.limits.timestampPeriod; }
     bool timestamps_supported() const { return timestamp_valid_bits_ > 0; }
 
+    // Real VK_ERROR_DEVICE_LOST only, sticky for this Device. Late subscribers are notified immediately.
+    // Retain the token to subscribe. Callbacks run outside the subscription lock and must not block, throw or call Vulkan.
+    // An in-flight callback may finish after token reset; capture owned state. Tokens may safely outlive the Device.
+    DeviceLossSubscription on_device_lost(std::function<void()> callback);
+    bool device_lost() const;
+    VkResult observe_result(VkResult result, const char* operation);
+
     // Validation (debug builds, or [gfx] validation). The counters cover everything the layer reported since create/reset.
     bool validation_enabled() const { return validation_; }
     ValidationStats validation_stats() const;
@@ -176,6 +202,9 @@ public:
     // Image formats: every image is checked with vkGetPhysicalDeviceImageFormatProperties2 (format, type, tiling, usage,
     // flags) and against the enabled compression features BEFORE vkCreateImage. Desktop NVIDIA GPUs have no ASTC and a
     // blind vkCreateImage with an ASTC format took the driver down in Wonder's Windows port. Results are cached.
+    // Maintenance5-only enums must be gated before even issuing capability queries.
+    bool format_enum_enabled(VkFormat format) const;
+    VkFormatProperties format_properties(VkFormat format) const;
     bool image_supported(const ImageDesc& d, std::string* why = nullptr);
     VkResult create_image(const ImageDesc& d, Image* out, std::string* why = nullptr);   // VK_ERROR_FORMAT_NOT_SUPPORTED when refused
     void destroy_image(Image& img);
@@ -193,14 +222,33 @@ public:
     void set_name(VkObjectType type, uint64_t handle, const char* name);     // VK_EXT_debug_utils, no-op without it
 
     // Live allocation counters of the allocator (for leak checks).
-    struct MemoryStats { uint64_t allocations = 0, blocks = 0, bytes = 0; };
+    struct HeapMemoryStats {
+        uint32_t index = 0;
+        bool device_local = false, host_visible = false;
+        uint64_t size = 0, allocation_bytes = 0, block_bytes = 0;
+        // VMA estimates/heuristics, even when informed by EXT_memory_budget.
+        uint64_t estimated_usage = 0, estimated_budget = 0;
+        // Unmodified driver gauges; zero budget means unavailable, not zero capacity.
+        bool driver_available = false;
+        uint64_t driver_usage = 0, driver_budget = 0;
+    };
+    struct MemoryStats {
+        bool available = false, memory_budget_enabled = false;
+        uint64_t allocations = 0, blocks = 0, bytes = 0, block_bytes = 0;
+        std::vector<HeapMemoryStats> heaps;
+    };
+    // Explicit, bounded O(memory heaps) snapshot. Not a process residency measurement.
+    // On UMA these allocations overlap RSS/PSS: never add them as independent RAM.
     MemoryStats memory_stats();
 
     struct Impl;                          // implementation detail (vk_device.cpp)
 
 private:
+    friend class Renderer;
     Device() = default;
     bool init(const DeviceDesc& desc, std::string* error);
+    void release_surface();
+    bool restore_surface(std::string* error);
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
@@ -211,7 +259,11 @@ private:
     uint32_t queue_family_ = 0;
     uint32_t timestamp_valid_bits_ = 0;
     std::mutex queue_mutex_;
+    mutable std::mutex loss_mutex_;
+    bool device_lost_ = false;
+    std::vector<std::weak_ptr<const DeviceLossListener>> loss_listeners_;
     VmaAllocator vma_ = nullptr;
+    bool memory_budget_enabled_ = false;
     VkPhysicalDeviceProperties props_ = {};
     DeviceFeatures features_;
     DeviceLimitsExt limits_;
@@ -221,6 +273,7 @@ private:
     bool validation_ = false;
     bool debug_utils_ = false;
     bool owns_platform_surface_ = false;
+    bool headless_ = true;
     Impl* impl_ = nullptr;
 };
 
@@ -257,6 +310,8 @@ struct RendererStats {
     uint64_t out_of_date = 0;             // OUT_OF_DATE / SUBOPTIMAL results seen
     uint64_t screenshots = 0;
     double gpu_ms_last = 0, gpu_ms_avg = 0;
+    uint64_t presents_succeeded = 0;      // VK_SUCCESS or VK_SUBOPTIMAL_KHR, not merely a present call
+    VkResult last_result = VK_NOT_READY; // most recent acquire/submit/present outcome
 };
 
 class Renderer {
@@ -287,6 +342,14 @@ public:
     // Headless mode only: change the size of the offscreen images (the resize path without a window).
     bool resize_headless(uint32_t w, uint32_t h);
 
+    // Windowed render thread only, one Renderer per Device, with guest GPU work quiesced and no acquired frame.
+    // Releases only WSI resources, retaining Device/Renderer, frame slots and guest resources. Cancels pending captures
+    // with an explicit warning (no pixels/file produced). Platform window may be detached/replaced after success.
+    bool suspend_surface(std::string* error = nullptr);
+    // After attaching a drawable platform window, create a fresh surface/swapchain on the same queue/device.
+    // Surface loss is recoverable; actual device loss/failed submission is not cleared or disguised as recovery.
+    bool resume_surface(std::string* error = nullptr);
+
     // Display extras (S14). The swapchain flavour in use: SDR 8 bit, HDR10 (ST 2084 on A2B10G10R10) or scRGB (linear float16). It is decided when the
     // renderer is created from [hdr] and what the surface offers; it can fall back to Sdr8 when the display leaves HDR mode. format_serial() changes
     // whenever the swapchain format changed, so passes that built pipelines for the format know to rebuild them.
@@ -294,6 +357,7 @@ public:
     VkColorSpaceKHR color_space() const;
     uint32_t format_serial() const;
     VkSwapchainKHR swapchain() const;
+    bool swapchain_ready() const;        // live, nonzero surface swapchain, no pending rebuild or failed GPU operation
     extras::LowLatency* low_latency();                 // never null; check enabled()
 
     VkExtent2D extent() const;

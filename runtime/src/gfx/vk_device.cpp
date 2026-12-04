@@ -263,7 +263,9 @@ void register_vma_gauges(VmaAllocator a, VkPhysicalDeviceType type) {
         g_guard_heap = mp ? vk_guard_discount_heap(*mp, type) : -1;
         g_guard_vma = a;
     }
+#ifdef _WIN32
     nxrt::memguard_set_discount(&gpu_bytes_for_guard);
+#endif
     auto cache = std::make_shared<VmaStatsCache>();
     nxrt::gauge_register("vma.device_usage_mb", [a, heap] {
         VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
@@ -282,7 +284,9 @@ void register_vma_gauges(VmaAllocator a, VkPhysicalDeviceType type) {
 }
 
 void unregister_vma_gauges() {
+#ifdef _WIN32
     nxrt::memguard_set_discount(nullptr);
+#endif
     {
         std::lock_guard<std::mutex> lk(g_guard_mu);   // waits for a guard read in flight; later reads see a null allocator
         g_guard_vma = nullptr;
@@ -341,13 +345,18 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 #endif
     const bool want_validation = desc.validation >= 0 ? desc.validation != 0 : config_get_bool("gfx", "validation", kDebugBuild);
     const bool headless = desc.headless >= 0 ? desc.headless != 0 : config_get_bool("gfx", "headless", false);
+    headless_ = headless;
     std::string gpu_want = !desc.gpu.empty() ? desc.gpu : config_get_str("gfx", "gpu", "");
 
     // DLSS / DLAA: Streamline must see the instance, device and swapchain calls, so the loader functions come from sl.interposer.dll
+#ifdef _WIN32
     if (PFN_vkGetInstanceProcAddr sl_gipa = extras::streamline_preinit()) volkInitializeCustom(sl_gipa);
-    else if (volkInitialize() != VK_SUCCESS) return fail("no Vulkan loader found (vulkan-1.dll)");
-    uint32_t inst_version = 0;
-    vkEnumerateInstanceVersion(&inst_version);
+    else
+#endif
+    if (volkInitialize() != VK_SUCCESS) return fail("no Vulkan loader found");
+    uint32_t inst_version = VK_API_VERSION_1_0;
+    if (!vkEnumerateInstanceVersion) return fail("Vulkan 1.3 is required; the loader only provides Vulkan 1.0");
+    if (vkEnumerateInstanceVersion(&inst_version) != VK_SUCCESS) return fail("could not query the Vulkan loader version");
     if (inst_version < VK_API_VERSION_1_3) return fail("Vulkan 1.3 is required; the loader offers less");
 
     if (!headless && !platform::has_window()) return fail("no platform window: create one (platform::create_window) or run headless");
@@ -548,9 +557,12 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT agpl = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     VkPhysicalDeviceTransformFeedbackFeaturesEXT atfb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT au8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
+    VkPhysicalDeviceMaintenance5FeaturesKHR am5 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
     VkPhysicalDevicePresentIdFeaturesKHR apid = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
     VkPhysicalDeviceAntiLagFeaturesAMD aal = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
     std::vector<const char*> dev_exts;
+    memory_budget_enabled_ = has_dext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (memory_budget_enabled_) dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     void* chain = nullptr;
     auto add_ext = [&](const char* name, void* feat_struct) {
         if (!has_dext(name)) return false;
@@ -561,6 +573,13 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         chain = feat_struct;
         return true;
     };
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT aroa = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR alr = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    const bool x_lr = add_ext(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, &alr);
+    const bool x_roa = add_ext(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME, &aroa) ||
+                       add_ext(VK_ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME, &aroa);
     const bool x_fsi = add_ext(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, &afsi);
     const bool x_dcc = add_ext(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME, &adcc);
     const bool x_dce = add_ext(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME, &adce);
@@ -571,6 +590,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_tfb = add_ext(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, &atfb);
     // 8-bit index buffers (the EXT and the KHR extension share the feature struct)
     const bool x_u8 = add_ext(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, &au8) || add_ext("VK_KHR_index_type_uint8", &au8);
+    const bool x_m5 = add_ext(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, &am5);
     // pipelines linked from separately compiled shader parts (nvn_gpl.cpp): needs VK_KHR_pipeline_library next to the extension itself
     const bool x_gpl = has_dext(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_dext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                        add_ext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, &agpl);
@@ -607,6 +627,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.dynamic_rendering = true;
     features_.synchronization2 = true;
     features_.geometry_shader = af.geometryShader;
+    features_.tessellation_shader = af.tessellationShader;
     features_.shader_float64 = af.shaderFloat64;
     features_.shader_int64 = af.shaderInt64;
     features_.dual_src_blend = af.dualSrcBlend;
@@ -629,6 +650,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.descriptor_indexing = a12.descriptorIndexing && a12.shaderSampledImageArrayNonUniformIndexing;
     features_.host_query_reset = a12.hostQueryReset;
     features_.fragment_shader_interlock = x_fsi && afsi.fragmentShaderPixelInterlock;
+    features_.fragment_shader_sample_interlock = x_fsi && afsi.fragmentShaderSampleInterlock;
+    features_.fragment_shader_shading_rate_interlock = x_fsi && afsi.fragmentShaderShadingRateInterlock;
+    features_.raster_order_color_attachment_access = x_roa && aroa.rasterizationOrderColorAttachmentAccess;
+    features_.dynamic_rendering_local_read = x_lr && alr.dynamicRenderingLocalRead;
     features_.depth_clip_control = x_dcc && adcc.depthClipControl;
     features_.depth_clip_enable = x_dce && adce.depthClipEnable;
     features_.custom_border_color = x_cbc && acbc.customBorderColors && acbc.customBorderColorWithoutFormat;
@@ -637,11 +662,13 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.dynamic_rendering_unused_attachments = x_drua && adrua.dynamicRenderingUnusedAttachments;
     features_.transform_feedback = x_tfb && atfb.transformFeedback;
     features_.index_type_uint8 = x_u8 && au8.indexTypeUint8;
+    features_.maintenance5 = x_m5 && am5.maintenance5;
     if (features_.transform_feedback) {   // transformFeedbackQueries is a property: the primitive counters of indirect draws under feedback need it
         VkPhysicalDeviceTransformFeedbackPropertiesEXT tfp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 tfpp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &tfp};
         vkGetPhysicalDeviceProperties2(physical_, &tfpp);
         features_.transform_feedback_queries = tfp.transformFeedbackQueries == VK_TRUE;
+        limits_.max_transform_feedback_buffers = tfp.maxTransformFeedbackBuffers;
     }
     features_.graphics_pipeline_library = x_gpl && agpl.graphicsPipelineLibrary;
     if (features_.graphics_pipeline_library) {
@@ -673,6 +700,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         limits_.max_buffer_size = p13.maxBufferSize;
         limits_.subgroup_size = p11.subgroupSize;
         limits_.subgroup_ops = p11.subgroupSupportedOperations;
+        limits_.subgroup_stages = p11.subgroupSupportedStages;
         limits_.min_subgroup_size = p13.minSubgroupSize;
         limits_.max_subgroup_size = p13.maxSubgroupSize;
         limits_.required_subgroup_stages = p13.requiredSubgroupSizeStages;
@@ -712,6 +740,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     aci.instance = instance_;
     aci.vulkanApiVersion = VK_API_VERSION_1_3;
     aci.pVulkanFunctions = &vf;
+    if (memory_budget_enabled_) aci.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
     r = vmaCreateAllocator(&aci, &vma_);
     if (r != VK_SUCCESS) return fail("vmaCreateAllocator failed (" + std::to_string(r) + ")");
     register_vma_gauges(vma_, props_.deviceType);
@@ -729,7 +758,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 }
 
 Device::~Device() {
-    if (device_) vkDeviceWaitIdle(device_);
+    if (device_) observe_result(vkDeviceWaitIdle(device_), "vkDeviceWaitIdle (destroy)");
     if (impl_) {
         if (impl_->once_fence) { vkDestroyFence(device_, impl_->once_fence, nullptr); vk_gauge_fences().sub(1); }
         if (impl_->once_pool) { vkDestroyCommandPool(device_, impl_->once_pool, nullptr); vk_gauge_command_pools().sub(1); }
@@ -737,10 +766,84 @@ Device::~Device() {
     unregister_vma_gauges();   // before the allocator goes: the gauges read it (the registry lock makes this wait for a running read)
     if (vma_) vmaDestroyAllocator(vma_);
     if (device_) vkDestroyDevice(device_, nullptr);
-    if (surface_ && owns_platform_surface_) platform::destroy_vulkan_surface(instance_, reinterpret_cast<uint64_t>(surface_));
+    release_surface();
     if (messenger_) vkDestroyDebugUtilsMessengerEXT(instance_, messenger_, nullptr);
     if (instance_) vkDestroyInstance(instance_, nullptr);
     delete impl_;
+}
+
+void Device::release_surface() {
+    if (surface_ && owns_platform_surface_)
+        platform::destroy_vulkan_surface(instance_, reinterpret_cast<uint64_t>(surface_));
+    surface_ = VK_NULL_HANDLE;
+    owns_platform_surface_ = false;
+}
+
+bool Device::restore_surface(std::string* error) {
+    auto fail = [&](const char* reason) {
+        NXLOG_E(kTag, "%s", reason);
+        if (error) *error = reason;
+        return false;
+    };
+    if (headless_ || surface_ || device_lost()) return fail("window surface restoration requires a suspended, live windowed Device");
+    uint64_t handle = 0;
+    if (!platform::has_window() || !platform::create_vulkan_surface(instance_, &handle))
+        return fail("no drawable platform window/surface for restoration");
+    const auto fresh = reinterpret_cast<VkSurfaceKHR>(handle);
+    VkBool32 supported = VK_FALSE;
+    const auto result = observe_result(vkGetPhysicalDeviceSurfaceSupportKHR(physical_, queue_family_, fresh, &supported),
+                                       "vkGetPhysicalDeviceSurfaceSupportKHR (restore)");
+    if (result != VK_SUCCESS || !supported) {
+        platform::destroy_vulkan_surface(instance_, handle);
+        return fail("replacement surface cannot present on the retained queue/device");
+    }
+    surface_ = fresh;
+    owns_platform_surface_ = true;
+    return true;
+}
+
+struct DeviceLossListener {
+    explicit DeviceLossListener(std::function<void()> fn) : notify(std::move(fn)) {}
+    std::function<void()> notify;
+};
+
+DeviceLossSubscription Device::on_device_lost(std::function<void()> callback) {
+    if (!callback) {
+        NXLOG_E(kTag, "cannot subscribe an empty device-loss callback");
+        return {};
+    }
+    auto listener = std::make_shared<const DeviceLossListener>(std::move(callback));
+    bool lost;
+    {
+        std::lock_guard lock(loss_mutex_);
+        lost = device_lost_;
+        if (!lost) {
+            std::erase_if(loss_listeners_, [](const auto& entry) { return entry.expired(); });
+            loss_listeners_.push_back(listener);
+        }
+    }
+    if (lost) listener->notify();
+    return listener;
+}
+
+bool Device::device_lost() const {
+    std::lock_guard lock(loss_mutex_);
+    return device_lost_;
+}
+
+VkResult Device::observe_result(VkResult result, const char* operation) {
+    if (result != VK_ERROR_DEVICE_LOST) return result;
+    std::vector<std::weak_ptr<const DeviceLossListener>> listeners;
+    {
+        std::lock_guard lock(loss_mutex_);
+        if (device_lost_) return result;
+        device_lost_ = true;
+        listeners.swap(loss_listeners_);
+    }
+    NXLOG_E(kTag, "%s reported VK_ERROR_DEVICE_LOST", operation ? operation : "Vulkan operation");
+    for (const auto& entry : listeners)
+        if (const auto listener = entry.lock()) listener->notify();
+    return result;
 }
 
 // ---- validation -------------------------------------------------------------------------------------------------------
@@ -775,6 +878,19 @@ FormatCheckStats Device::format_check_stats() const {
     return {impl_->fmt_checks.load(), impl_->fmt_hits.load(), impl_->fmt_rejected.load()};
 }
 
+bool Device::format_enum_enabled(VkFormat format) const {
+    if (!physical_ || format == VK_FORMAT_UNDEFINED) return false;
+    if (format == VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR || format == VK_FORMAT_A8_UNORM_KHR)
+        return features_.maintenance5;
+    return true;
+}
+
+VkFormatProperties Device::format_properties(VkFormat format) const {
+    VkFormatProperties properties{};
+    if (format_enum_enabled(format)) vkGetPhysicalDeviceFormatProperties(physical_, format, &properties);
+    return properties;
+}
+
 bool Device::image_supported(const ImageDesc& d, std::string* why) {
     auto no = [&](const std::string& m) {
         if (why) *why = m;
@@ -783,6 +899,7 @@ bool Device::image_supported(const ImageDesc& d, std::string* why) {
     char fmtbuf[48];
     std::snprintf(fmtbuf, sizeof fmtbuf, "format %d", static_cast<int>(d.format));
     if (d.format == VK_FORMAT_UNDEFINED) return no("VK_FORMAT_UNDEFINED");
+    if (!format_enum_enabled(d.format)) return no(std::string(fmtbuf) + ": format extension/feature is not enabled");
     if (!d.width || !d.height || !d.depth || !d.mip_levels || !d.array_layers) return no("a zero image dimension");
     if (is_astc(d.format) && !features_.astc_ldr) return no(std::string(fmtbuf) + ": ASTC, textureCompressionASTC_LDR is not available on " + props_.deviceName);
     if (is_bc(d.format) && !features_.bc) return no(std::string(fmtbuf) + ": BC, textureCompressionBC is not available on " + props_.deviceName);
@@ -846,7 +963,7 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     Image img;
     VkImage handle = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
-    VkResult r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    VkResult r = observe_result(vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr), "vmaCreateImage");
     if (r != VK_SUCCESS) {
         if (why) *why = "vmaCreateImage failed (" + std::to_string(r) + ")";
         return r;
@@ -874,7 +991,7 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
         else if (d.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) vi.viewType = d.array_layers > 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
         else vi.viewType = d.array_layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
         vi.subresourceRange = {aspect_of(d.format), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-        r = vkCreateImageView(device_, &vi, nullptr, &img.view);
+        r = observe_result(vkCreateImageView(device_, &vi, nullptr, &img.view), "vkCreateImageView");
         if (r != VK_SUCCESS) {
             vmaDestroyImage(vma_, handle, alloc);
             vk_gauge_images().sub(1);
@@ -906,7 +1023,7 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     if (use == MemoryUse::Readback) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo info = {};
     Buffer b;
-    VkResult r = vmaCreateBuffer(vma_, &bi, &ai, &b.buffer, &b.allocation, &info);
+    VkResult r = observe_result(vmaCreateBuffer(vma_, &bi, &ai, &b.buffer, &b.allocation, &info), "vmaCreateBuffer");
     if (r != VK_SUCCESS) return r;
     vk_gauge_buffers().add(1);
     if (use == MemoryUse::Upload || use == MemoryUse::Readback) {      // S34: where host-visible buffers live (device-local host-visible = resizable BAR, else system memory)
@@ -937,11 +1054,11 @@ void Device::destroy_buffer(Buffer& b) {
 }
 
 void Device::flush_buffer(const Buffer& b) {
-    if (b.allocation) vmaFlushAllocation(vma_, b.allocation, 0, VK_WHOLE_SIZE);
+    if (b.allocation) observe_result(vmaFlushAllocation(vma_, b.allocation, 0, VK_WHOLE_SIZE), "vmaFlushAllocation");
 }
 
 void Device::invalidate_buffer(const Buffer& b) {
-    if (b.allocation) vmaInvalidateAllocation(vma_, b.allocation, 0, VK_WHOLE_SIZE);
+    if (b.allocation) observe_result(vmaInvalidateAllocation(vma_, b.allocation, 0, VK_WHOLE_SIZE), "vmaInvalidateAllocation");
 }
 
 // ---- one-shot submit, idle, stats -------------------------------------------------------------------------------------
@@ -952,40 +1069,77 @@ bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = 1;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device_, &ai, &cmd) != VK_SUCCESS) return false;
+    if (observe_result(vkAllocateCommandBuffers(device_, &ai, &cmd), "vkAllocateCommandBuffers") != VK_SUCCESS) return false;
     vk_gauge_command_buffers().add(1);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
-    fn(cmd);
-    vkEndCommandBuffer(cmd);
+    VkResult result = observe_result(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer (one-shot)");
+    if (result == VK_SUCCESS) {
+        fn(cmd);
+        result = observe_result(vkEndCommandBuffer(cmd), "vkEndCommandBuffer (one-shot)");
+    }
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    bool ok;
-    {
+    if (result == VK_SUCCESS) {
         std::lock_guard<std::mutex> ql(queue_mutex_);
-        ok = vkQueueSubmit(queue_, 1, &si, impl_->once_fence) == VK_SUCCESS;
+        result = vkQueueSubmit(queue_, 1, &si, impl_->once_fence);
     }
-    if (ok) ok = vkWaitForFences(device_, 1, &impl_->once_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
-    vkResetFences(device_, 1, &impl_->once_fence);
+    bool ok = observe_result(result, "vkQueueSubmit (one-shot)") == VK_SUCCESS;
+    if (ok) ok = observe_result(vkWaitForFences(device_, 1, &impl_->once_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences (one-shot)") == VK_SUCCESS;
+    if (observe_result(vkResetFences(device_, 1, &impl_->once_fence), "vkResetFences (one-shot)") != VK_SUCCESS) ok = false;
     vkFreeCommandBuffers(device_, impl_->once_pool, 1, &cmd);
     vk_gauge_command_buffers().sub(1);
     return ok;
 }
 
 void Device::wait_idle() {
-    std::lock_guard<std::mutex> ql(queue_mutex_);
-    vkDeviceWaitIdle(device_);
+    VkResult result;
+    {
+        std::lock_guard<std::mutex> ql(queue_mutex_);
+        result = vkDeviceWaitIdle(device_);
+    }
+    observe_result(result, "vkDeviceWaitIdle");
 }
 
 Device::MemoryStats Device::memory_stats() {
-    VmaTotalStatistics st;
-    vmaCalculateStatistics(vma_, &st);
     MemoryStats m;
-    m.allocations = st.total.statistics.allocationCount;
-    m.blocks = st.total.statistics.blockCount;
-    m.bytes = st.total.statistics.allocationBytes;
+    if (!vma_) return m;
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(vma_, budgets);
+    const VkPhysicalDeviceMemoryProperties* properties = nullptr;
+    vmaGetMemoryProperties(vma_, &properties);
+    if (!properties) return m;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 raw{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    if (memory_budget_enabled_) {
+        raw.pNext = &driver;
+        vkGetPhysicalDeviceMemoryProperties2(physical_, &raw);
+    }
+    m.available = true;
+    m.memory_budget_enabled = memory_budget_enabled_;
+    for (uint32_t i = 0; i < properties->memoryHeapCount; ++i) {
+        const auto& b = budgets[i];
+        HeapMemoryStats h;
+        h.index = i;
+        h.device_local = properties->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+        for (uint32_t j = 0; j < properties->memoryTypeCount; ++j)
+            if (properties->memoryTypes[j].heapIndex == i &&
+                (properties->memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) h.host_visible = true;
+        h.size = properties->memoryHeaps[i].size;
+        h.allocation_bytes = b.statistics.allocationBytes;
+        h.block_bytes = b.statistics.blockBytes;
+        h.estimated_usage = b.usage;
+        h.estimated_budget = b.budget;
+        h.driver_available = memory_budget_enabled_ && driver.heapBudget[i] != 0;
+        h.driver_usage = driver.heapUsage[i];
+        h.driver_budget = driver.heapBudget[i];
+        m.allocations += b.statistics.allocationCount;
+        m.blocks += b.statistics.blockCount;
+        m.bytes += h.allocation_bytes;
+        m.block_bytes += h.block_bytes;
+        m.heaps.push_back(h);
+    }
     return m;
 }
 

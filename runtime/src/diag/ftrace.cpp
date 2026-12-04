@@ -4,14 +4,20 @@
 //   # zone <id> <name>        # thread <index> <os tid> <name>        <t_ns> <dur_ns> <thread index> <zone id> <arg>
 #include "nxrt/ftrace.h"
 
+#ifdef _WIN32
 #include <windows.h>
-
 #include <intrin.h>
+#else
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,6 +43,9 @@ struct Ev {
 constexpr uint32_t kMaxThreads = 1024;
 
 Ev* g_ev = nullptr;
+#ifndef _WIN32
+std::unique_ptr<Ev[]> g_storage;
+#endif
 size_t g_cap = 0;
 std::atomic<size_t> g_n{0};
 std::mutex g_mu;                                   // names and the file
@@ -54,16 +63,22 @@ size_t g_threads_written = 0;
 bool g_started = false;
 thread_local int t_index = -1;
 
+#ifdef _WIN32
 uint64_t qpc_freq() {
     static const uint64_t f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return static_cast<uint64_t>(x.QuadPart); }();
     return f;
 }
+#endif
 
 int thread_index() {
     if (t_index >= 0) return t_index;
     const uint16_t i = g_next_thread.fetch_add(1);
     if (i >= kMaxThreads) { t_index = static_cast<int>(kMaxThreads - 1); return t_index; }
+#ifdef _WIN32
     g_thread_tids[i] = GetCurrentThreadId();
+#else
+    g_thread_tids[i] = static_cast<uint32_t>(syscall(SYS_gettid));
+#endif
     t_index = i;
     return t_index;
 }
@@ -87,7 +102,7 @@ void flush_locked() {
 
 void writer_main() {
     while (!g_stop.load()) {
-        for (int i = 0; i < 10 && !g_stop.load(); ++i) Sleep(100);
+        for (int i = 0; i < 10 && !g_stop.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         std::lock_guard<std::mutex> lk(g_mu);
         flush_locked();
     }
@@ -96,10 +111,15 @@ void writer_main() {
 }  // namespace
 
 uint64_t now_ns() {
+#ifdef _WIN32
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
     const uint64_t q = static_cast<uint64_t>(c.QuadPart), f = qpc_freq();
     return (q / f) * 1000000000ull + ((q % f) * 1000000000ull) / f;
+#else
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
 }
 
 uint16_t zone_id(const char* name) {
@@ -133,6 +153,7 @@ void mark(const char* name, uint32_t arg) {
 
 namespace {
 std::atomic<uint64_t> g_last_frame{0};
+#ifdef _WIN32
 std::atomic<uint32_t> g_stall_ms{0};
 std::thread g_sampler;
 
@@ -211,6 +232,7 @@ void sampler_main(std::string path) {
     }
     std::fclose(f);
 }
+#endif
 }  // namespace
 
 void frame() {
@@ -227,16 +249,34 @@ void start_from_config() {
     const std::string path = config_get_str("prof", "trace", "");
     if (path.empty()) return;
     g_cap = static_cast<size_t>(config_get_int("prof", "trace_events", 6000000));
+#ifdef _WIN32
     g_ev = static_cast<Ev*>(VirtualAlloc(nullptr, g_cap * sizeof(Ev), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    g_storage.reset(new (std::nothrow) Ev[g_cap]{});
+    g_ev = g_storage.get();
+#endif
     if (!g_ev) return;
     g_file = std::fopen(path.c_str(), "wb");
-    if (!g_file) { VirtualFree(g_ev, 0, MEM_RELEASE); g_ev = nullptr; return; }
+    if (!g_file) {
+#ifdef _WIN32
+        VirtualFree(g_ev, 0, MEM_RELEASE);
+#else
+        g_storage.reset();
+#endif
+        g_ev = nullptr;
+        NXLOG_E("prof", "cannot open frame trace: %s", path.c_str());
+        return;
+    }
     g_started = true;
     g_on.store(true);
     g_writer = std::thread(writer_main);
     if (const int64_t sm = config_get_int("prof", "stall_ms", 0); sm > 0) {
+#ifdef _WIN32
         g_stall_ms.store(static_cast<uint32_t>(sm));
         g_sampler = std::thread(sampler_main, path + ".stacks");
+#else
+        NXLOG_E("prof", "Windows thread-cycle/stack stall sampling is unsupported on this platform; frame tracing remains active");
+#endif
     }
     NXLOG_I("prof", "frame trace on: %s (%zu events)", path.c_str(), g_cap);
 }
@@ -246,7 +286,9 @@ void stop() {
     g_on.store(false);
     g_stop.store(true);
     if (g_writer.joinable()) g_writer.join();
+#ifdef _WIN32
     if (g_sampler.joinable()) g_sampler.join();
+#endif
     std::lock_guard<std::mutex> lk(g_mu);
     flush_locked();
     if (g_file) { std::fclose(g_file); g_file = nullptr; }

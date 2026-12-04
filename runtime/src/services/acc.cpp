@@ -20,11 +20,13 @@
 // (0x407C), 124-100 ResultUserNotExist (0xC87C). Module 110 (nifm) 300 comes from ScarletNX's comment; Switchbrew's page does not
 // list it (checked), so that code is unconfirmed.
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <vector>
 
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "nxrt/services.h"
 #include "nxrt/services_api.h"
 #include "services_internal.h"
@@ -102,7 +104,16 @@ std::shared_ptr<ipc::Service> make_profile(const Uid& u) {
         s.add_cmd(0, "Get", [u](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
             // UserData (0x80 bytes) into the guest's buffer: all zeros, which is the default icon with no Mii.
             const std::vector<uint8_t> user_data(0x80, 0);
+#ifndef _WIN32
+            const auto buffer = req.out_buf(0);
+            if (buffer.size < user_data.size()) return kernel::kInvalidSize;
+            if (!mem::copy_to_guest(buffer.addr, user_data.data(), user_data.size())) {
+                NXLOG_W("acc", "port-local profile output is not owned writable guest memory");
+                return kernel::kInvalidAddress;
+            }
+#else
             buf_write(req.out_buf(0), user_data.data(), user_data.size());
+#endif
             push_profile_base(rsp, u);
             return 0;
         });
@@ -126,7 +137,9 @@ std::shared_ptr<ipc::Service> make_async_context() {
     auto done = std::make_shared<ServiceEvent>(true);
     return make_iface("IAsyncContext", [done](ipc::Service& s) {
         s.add_cmd(0, "GetSystemEvent", [done](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-            rsp.out_copy.push_back(done->new_handle());
+            const auto handle = done->new_handle();
+            if (!handle) return kernel::kOutOfHandles;
+            rsp.out_copy.push_back(handle);
             return 0;
         });
         s.add_cmd(1, "Cancel", [](ipc::Request&, ipc::Response&) -> uint32_t { return 0; });
@@ -287,6 +300,76 @@ void setup_sys(ipc::Service& s) {
 }
 
 }  // namespace
+
+#ifndef _WIN32
+void register_account_service(std::optional<bool> user_account_switch_locked) {
+    auto initialized = std::make_shared<std::atomic<bool>>(false);
+    const Uid uid = local_uid();
+    add("acc:u0", [initialized, user_account_switch_locked, uid] {
+        return make_iface("acc:u0", [initialized, user_account_switch_locked, uid](ipc::Service& s) {
+            const ipc::Handler initialize = [initialized](ipc::Request& req, ipc::Response&) -> uint32_t {
+                if (!req.has_pid || req.in_size < sizeof(uint64_t)) {
+                    NXLOG_W("acc", "InitializeApplicationInfo requires a PID descriptor and placeholder");
+                    return req.has_pid ? kernel::kInvalidSize : kernel::kInvalidCombination;
+                }
+                // This runtime has one process; the wire PID is a placeholder, not an authenticated host identity.
+                initialized->store(true, std::memory_order_release);
+                NXLOG_D("acc", "initialized port-local process client; no Nintendo identity, authentication or save access");
+                return 0;
+            };
+            s.add_cmd(100, "InitializeApplicationInfoV0", initialize);
+            s.add_cmd(140, "InitializeApplicationInfo", initialize);
+            s.add_cmd(160, "InitializeApplicationInfoV2", initialize);
+            const auto validate_user = [initialized, uid](const ipc::Request& req) -> uint32_t {
+                if (!initialized->load(std::memory_order_acquire)) return kernel::kInvalidState;
+                if (req.in_size < sizeof(Uid)) return kernel::kInvalidSize;
+                const auto requested = arg_uid(req, 0);
+                if (requested.null()) return res(124, 20);
+                return requested == uid ? 0 : res(124, 100);
+            };
+            s.add_cmd(1, "GetUserExistence", [initialized, uid](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+                if (!initialized->load(std::memory_order_acquire)) return kernel::kInvalidState;
+                if (req.in_size < sizeof(Uid)) return kernel::kInvalidSize;
+                if (req.has_pid || !req.in_copy.empty() || !req.in_move.empty() || !req.in_services.empty() ||
+                    !req.a.empty() || !req.b.empty() || !req.w.empty() || !req.x.empty() || !req.c.empty()) {
+                    NXLOG_W("acc", "GetUserExistence takes only a UID: no PID, buffers, handles or input interfaces");
+                    return kernel::kInvalidCombination;
+                }
+                // Upstream answers false, not InvalidUserId/UserNotExist, for a null or unknown UID.
+                const auto requested = arg_uid(req, 0);
+                rsp.push<uint8_t>(!requested.null() && requested == uid ? 1 : 0);
+                return 0;
+            });
+            s.add_cmd(101, "GetBaasAccountManagerForApplication",
+                      [validate_user](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+                if (const auto result = validate_user(req)) return result;
+                rsp.push_object(make_manager(arg_uid(req, 0)));
+                return 0;
+            });
+            s.add_cmd(5, "GetProfile",
+                      [validate_user](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+                if (const auto result = validate_user(req)) return result;
+                rsp.push_object(make_profile(arg_uid(req, 0)));
+                return 0;
+            });
+            s.add_cmd(150, "IsUserAccountSwitchLocked",
+                      [initialized, user_account_switch_locked](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+                if (!initialized->load(std::memory_order_acquire)) {
+                    NXLOG_W("acc", "account-switch policy requested before process-client initialization");
+                    return kernel::kInvalidState;
+                }
+                if (!user_account_switch_locked.has_value()) {
+                    NXLOG_W("acc", "account-switch policy is unconfigured; refusing an invented value");
+                    return kernel::kNotImplemented;
+                }
+                rsp.push<uint8_t>(*user_account_switch_locked ? 1 : 0);
+                return 0;
+            });
+        });
+    });
+    NXLOG_I("acc", "one configured port-local launch user; upstream offline account model, no Nintendo authentication");
+}
+#endif
 
 void register_acc() {
     add("acc:u0", [] { return make_iface("acc:u0", setup_app); });

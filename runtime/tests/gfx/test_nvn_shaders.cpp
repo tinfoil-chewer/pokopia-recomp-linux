@@ -12,6 +12,15 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <optional>
+#include <thread>
+#include <unistd.h>
+#endif
+
 #include "nvn_shaders.h"
 #include "test_framework.h"
 #include "project_root.h"
@@ -65,6 +74,103 @@ void make_control(uint8_t* ctrl, uint32_t code_size, uint32_t const_offset, uint
     put(0x74c, 4);
     put(0x750, 2);
 }
+
+#ifndef _WIN32
+struct ShaderPackFixture {
+    static constexpr unsigned count = 8;
+    fs::path root, dir, pack, fresh;
+    bool ready = false;
+    bool owns_root = false;
+    std::vector<std::pair<std::string, std::optional<std::string>>> environment;
+
+    ShaderPackFixture() {
+        static std::atomic<unsigned> next{0};
+        root = fs::path("build") / ("nxrt_shader_pack_" + std::to_string(::getpid()) + "_" + std::to_string(next++));
+        dir = root / "spirv";
+        pack = root / "spirv.preload.pack";
+        fresh = root / "spirv.preload.pack.new";
+        std::error_code ec;
+        fs::create_directories("build", ec);
+        owns_root = fs::create_directory(root, ec);
+        ready = owns_root && fs::create_directory(dir, ec);
+        ready = ready && set_env("NXRT_NVN_SHADER_PACK", "1") &&
+                set_env("NXRT_NVN_SHADER_ORDER", (root / "order.txt").string()) &&
+                set_env("NXRT_NVN_SHADER_PRELOAD_THREADS", "2") &&
+                set_env("NXRT_NVN_SHADER_OVERRIDE", "");
+    }
+
+    ~ShaderPackFixture() {
+        for (auto it = environment.rbegin(); it != environment.rend(); ++it) {
+            if (it->second) ::setenv(it->first.c_str(), it->second->c_str(), 1);
+            else ::unsetenv(it->first.c_str());
+        }
+        std::error_code ec;
+        if (owns_root) fs::remove_all(root, ec);
+    }
+
+    bool set_env(const char* key, const std::string& value) {
+        const char* old = std::getenv(key);
+        environment.emplace_back(key, old ? std::optional<std::string>(old) : std::nullopt);
+        return ::setenv(key, value.c_str(), 1) == 0;
+    }
+
+    static std::string hash(unsigned i) {
+        const std::string code = "asset-free shader pack " + std::to_string(i);
+        return sha1_hex(code.data(), code.size()).substr(0, 16);
+    }
+
+    static std::vector<uint32_t> words(unsigned local_x) {
+        return {0x07230203, 0x00010000, 0, 6, 0,
+                0x00020011, 1,                          // OpCapability Shader
+                0x0003000e, 0, 1,                       // OpMemoryModel Logical GLSL450
+                0x0005000f, 5, 4, 0x6e69616d, 0,        // OpEntryPoint GLCompute %4 "main"
+                0x00060010, 4, 17, local_x, 1, 1,        // OpExecutionMode LocalSize
+                0x00020013, 1,                          // OpTypeVoid
+                0x00030021, 2, 1,                       // OpTypeFunction
+                0x00050036, 1, 4, 0, 2,                 // OpFunction
+                0x000200f8, 5, 0x000100fd, 0x00010038};  // OpLabel, OpReturn, OpFunctionEnd
+    }
+
+    static bool write(const fs::path& path, const void* data, size_t size) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+        out.close();
+        return static_cast<bool>(out);
+    }
+
+    bool seed(unsigned base = 1) {
+        std::string results = "hash\tresources\tversion\n", order;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto spv = words(base + i);
+            if (!write(dir / (hash(i) + ".spv"), spv.data(), spv.size() * sizeof(uint32_t))) return false;
+            results += hash(i) + "\t\t" + std::to_string(base) + "\n";
+            order += hash(i) + "\n";
+        }
+        return write(dir / "results.tsv", results.data(), results.size()) &&
+               write(root / "order.txt", order.data(), order.size());
+    }
+
+    bool build_pack() {
+        ShaderCache writer;
+        if (!writer.open(dir.string())) return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::error_code ec;
+            if (fs::is_regular_file(fresh, ec)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    }
+
+    bool remove_spv() const {
+        for (unsigned i = 0; i < count; ++i) {
+            std::error_code ec;
+            if (!fs::remove(dir / (hash(i) + ".spv"), ec)) return false;
+        }
+        return true;
+    }
+};
+#endif
 
 }  // namespace
 
@@ -172,6 +278,97 @@ NXTEST(cache_rejects_malformed_control) {
     CHECK(c.find(code, ctrl) == nullptr);
     CHECK(c.find(nullptr, ctrl) == nullptr);
 }
+
+#ifndef _WIN32
+NXTEST(posix_pack_roundtrip_concurrent_reads) {
+    ShaderPackFixture f;
+    REQUIRE(f.ready);
+    REQUIRE(f.seed());
+    REQUIRE(f.build_pack());
+    REQUIRE(f.remove_spv());
+    REQUIRE(f.set_env("NXRT_NVN_SHADER_PRELOAD_THREADS", "0"));
+    ShaderCache cache;
+    REQUIRE(cache.open(f.dir.string()));
+    CHECK(fs::exists(f.pack));
+    CHECK(!fs::exists(f.fresh));
+
+    std::atomic<bool> go{false};
+    std::atomic<unsigned> failed{0};
+    std::vector<std::thread> readers;
+    for (unsigned i = 0; i < f.count; ++i) readers.emplace_back([&, i] {
+        const auto expected = f.words(i + 1);
+        while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+        for (unsigned n = 0; n < 16; ++n) {
+            const ShaderInfo* shader = cache.load_stub(f.hash(i));
+            if (!shader || shader->spirv != expected) {
+                failed.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            // Each reader owns a different hash; force another pack read, not an in-memory cache hit.
+            cache.release_stub_spirv(shader);
+        }
+    });
+    go.store(true, std::memory_order_release);
+    for (auto& reader : readers) reader.join();
+    CHECK_EQ(failed.load(), 0u);
+}
+
+NXTEST(posix_pack_truncation_preserves_loaded_shader_and_fallback) {
+    ShaderPackFixture f;
+    REQUIRE(f.ready);
+    REQUIRE(f.seed());
+    REQUIRE(f.build_pack());
+    REQUIRE(f.remove_spv());
+    REQUIRE(f.set_env("NXRT_NVN_SHADER_PRELOAD_THREADS", "0"));
+    ShaderCache cache;
+    REQUIRE(cache.open(f.dir.string()));
+    const ShaderInfo* loaded = cache.load_stub(f.hash(f.count - 1));
+    REQUIRE(loaded);
+    std::error_code ec;
+    fs::resize_file(f.pack, 33, ec);  // Keep the header and only one byte of the first compressed frame.
+    REQUIRE(!ec);
+    CHECK(cache.load_stub(f.hash(0)) == nullptr);
+    CHECK(cache.load_stub(f.hash(f.count - 1)) == loaded);
+    CHECK(loaded->spirv == f.words(f.count));
+
+    const auto fallback = f.words(19);
+    REQUIRE(f.write(f.dir / (f.hash(2) + ".spv"), fallback.data(), fallback.size() * sizeof(uint32_t)));
+    const ShaderInfo* shader = cache.load_stub(f.hash(2));
+    REQUIRE(shader);
+    CHECK(shader->spirv == fallback);
+    ShaderCache reopened;
+    REQUIRE(reopened.open(f.dir.string()));
+    CHECK(reopened.load_stub(f.hash(0)) == nullptr);
+    shader = reopened.load_stub(f.hash(2));
+    REQUIRE(shader);
+    CHECK(shader->spirv == fallback);
+}
+
+NXTEST(posix_pack_atomic_replacement_keeps_old_reader) {
+    ShaderPackFixture f;
+    REQUIRE(f.ready);
+    REQUIRE(f.seed());
+    REQUIRE(f.build_pack());
+    REQUIRE(f.set_env("NXRT_NVN_SHADER_PRELOAD_THREADS", "0"));
+    ShaderCache old;
+    REQUIRE(old.open(f.dir.string()));
+    // A changed results.tsv line invalidates the old frames for the builder, but not the open reader's snapshot.
+    REQUIRE(f.seed(33));
+    REQUIRE(f.set_env("NXRT_NVN_SHADER_PRELOAD_THREADS", "2"));
+    REQUIRE(f.build_pack());
+    REQUIRE(f.remove_spv());
+    REQUIRE(f.set_env("NXRT_NVN_SHADER_PRELOAD_THREADS", "0"));
+    ShaderCache replacement;
+    REQUIRE(replacement.open(f.dir.string()));
+    CHECK(!fs::exists(f.fresh));
+    const ShaderInfo* before = old.load_stub(f.hash(0));
+    const ShaderInfo* after = replacement.load_stub(f.hash(0));
+    REQUIRE(before);
+    REQUIRE(after);
+    CHECK(before->spirv == f.words(1));
+    CHECK(after->spirv == f.words(33));
+}
+#endif
 
 NXTEST(corpus_all_blocks_through_shader_cache) {
     std::string manifest;

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "services_internal.h"
 
 namespace nxrt::services {
@@ -62,7 +63,14 @@ uint32_t put_codes(ipc::Request& req, ipc::Response& rsp, uint32_t max) {
     const uint64_t n = std::min<uint64_t>(b.size / 8, max);
     std::vector<uint8_t> v(n * 8, 0);
     for (uint64_t i = 0; i < n; ++i) put_code(&v[i * 8], static_cast<Language>(i));
+#ifndef _WIN32
+    if (!mem::copy_to_guest(b.addr, v.data(), v.size())) {
+        NXLOG_W("set", "GetAvailableLanguageCodes: output is not mapped writable guest memory");
+        return kernel::kInvalidAddress;
+    }
+#else
     buf_write(b, v.data(), v.size());
+#endif
     rsp.push<int32_t>(static_cast<int32_t>(n));
     return 0;
 }
@@ -181,7 +189,7 @@ std::string read_setting_text(const ipc::Buffer& b) {
 }
 
 // ---- set (ISettingsServer) ------------------------------------------------------------------------------------------------------
-void setup_set(ipc::Service& s) {
+void setup_language_settings(ipc::Service& s) {
     s.add_cmd(0, "GetLanguageCode", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
         rsp.push<uint64_t>(language_code_u64(profile().language));
         return 0;
@@ -190,6 +198,12 @@ void setup_set(ipc::Service& s) {
         return put_codes(req, rsp, kLanguageCountV1);
     });
     s.add_cmd(2, "MakeLanguageCode", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+#ifndef _WIN32
+        if (req.in_size < 4) {
+            NXLOG_W("set", "MakeLanguageCode: missing language argument");
+            return kernel::kInvalidSize;
+        }
+#endif
         const uint32_t l = req.arg<uint32_t>(0);
         if (l >= kLanguageCount) {
             NXLOG_W("set", "MakeLanguageCode(%u): out of range", l);
@@ -213,6 +227,10 @@ void setup_set(ipc::Service& s) {
         rsp.push<int32_t>(static_cast<int32_t>(kLanguageCount));
         return 0;
     });
+}
+
+void setup_set(ipc::Service& s) {
+    setup_language_settings(s);
     s.add_cmd(8, "GetQuestFlag", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
         rsp.push<uint8_t>(0);   // not a kiosk unit (Ryujinx answers false too)
         return 0;
@@ -295,6 +313,17 @@ void setup_set_sys(ipc::Service& s) {
 }
 
 }  // namespace
+
+#ifndef _WIN32
+bool register_language_settings_service() {
+    if (static_cast<uint32_t>(profile().language) >= kLanguageCount || profile().region < 0 || profile().region > 5) {
+        NXLOG_E("set", "Read-only settings registration refused invalid language/region profile");
+        return false;
+    }
+    add("set", [] { return make_iface("set", setup_language_settings); });
+    return true;
+}
+#endif
 
 void register_settings() {
     add("set", [] { return make_iface("set", setup_set); });

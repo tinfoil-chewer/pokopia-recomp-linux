@@ -118,37 +118,37 @@ NXTEST(set_heap_size_grow_keeps_contents) {
     setup();
     Call r = svc(0x01, 0, 2 * kMiB);
     CHECK_EQ(r.rc, 0u);
-    CHECK_EQ(r.x1, mem::kHeapBase);
+    CHECK_EQ(r.x1, mem::layout().heap_base);
     CHECK_EQ(nxrt::svc_current_heap_size(), 2 * kMiB);
-    *word_at(mem::kHeapBase) = 0x11223344u;
-    *word_at(mem::kHeapBase + 2 * kMiB - 4) = 0x55667788u;
+    *word_at(mem::layout().heap_base) = 0x11223344u;
+    *word_at(mem::layout().heap_base + 2 * kMiB - 4) = 0x55667788u;
 
     r = svc(0x01, 0, 6 * kMiB);
     CHECK_EQ(r.rc, 0u);
-    CHECK_EQ(r.x1, mem::kHeapBase);
+    CHECK_EQ(r.x1, mem::layout().heap_base);
     CHECK_EQ(nxrt::svc_current_heap_size(), 6 * kMiB);
-    CHECK_EQ(*word_at(mem::kHeapBase), 0x11223344u);
-    CHECK_EQ(*word_at(mem::kHeapBase + 2 * kMiB - 4), 0x55667788u);
-    *word_at(mem::kHeapBase + 6 * kMiB - 4) = 0x99AABBCCu;
-    CHECK_EQ(*word_at(mem::kHeapBase + 6 * kMiB - 4), 0x99AABBCCu);
+    CHECK_EQ(*word_at(mem::layout().heap_base), 0x11223344u);
+    CHECK_EQ(*word_at(mem::layout().heap_base + 2 * kMiB - 4), 0x55667788u);
+    *word_at(mem::layout().heap_base + 6 * kMiB - 4) = 0x99AABBCCu;
+    CHECK_EQ(*word_at(mem::layout().heap_base + 6 * kMiB - 4), 0x99AABBCCu);
     teardown();
 }
 
 NXTEST(set_heap_size_shrink_makes_tail_inaccessible) {
     setup();
     CHECK_EQ(svc(0x01, 0, 6 * kMiB).rc, 0u);
-    *word_at(mem::kHeapBase + 5 * kMiB) = 0xABCDu;
-    CHECK_EQ(touch(mem::kHeapBase + 5 * kMiB, false), 1);
+    *word_at(mem::layout().heap_base + 5 * kMiB) = 0xABCDu;
+    CHECK_EQ(touch(mem::layout().heap_base + 5 * kMiB, false), 1);
 
     Call r = svc(0x01, 0, 2 * kMiB);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(nxrt::svc_current_heap_size(), 2 * kMiB);
-    CHECK_EQ(touch(mem::kHeapBase + 5 * kMiB, false), 0);  // the tail is decommitted
-    CHECK_EQ(touch(mem::kHeapBase, true), 1);              // the kept part still works
+    CHECK_EQ(touch(mem::layout().heap_base + 5 * kMiB, false), 0);  // the tail is decommitted
+    CHECK_EQ(touch(mem::layout().heap_base, true), 1);              // the kept part still works
 
     // Growing again commits the tail afresh.
     CHECK_EQ(svc(0x01, 0, 4 * kMiB).rc, 0u);
-    CHECK_EQ(touch(mem::kHeapBase + 3 * kMiB, true), 1);
+    CHECK_EQ(touch(mem::layout().heap_base + 3 * kMiB, true), 1);
     teardown();
 }
 
@@ -172,10 +172,10 @@ NXTEST(query_memory_heap_and_gap) {
     setup();
     CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
     MemInfo mi{};
-    Call r = svc(0x06, reinterpret_cast<uint64_t>(&mi), 0, mem::kHeapBase + 4 * kPg);
+    Call r = svc(0x06, reinterpret_cast<uint64_t>(&mi), 0, mem::layout().heap_base + 4 * kPg);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(r.x1, 0ull);
-    CHECK_EQ(mi.base, mem::kHeapBase);
+    CHECK_EQ(mi.base, mem::layout().heap_base);
     CHECK_EQ(mi.size, 2 * kMiB);
     CHECK_EQ(mi.type, kTypeHeap);
     CHECK_EQ(mi.perm, 3u);
@@ -184,8 +184,8 @@ NXTEST(query_memory_heap_and_gap) {
     CHECK_EQ(mi.dev, 0u);
 
     // Past the end of the heap is a free gap that starts right after it.
-    mi = query(mem::kHeapBase + 3 * kMiB);
-    CHECK_EQ(mi.base, mem::kHeapBase + 2 * kMiB);
+    mi = query(mem::layout().heap_base + 3 * kMiB);
+    CHECK_EQ(mi.base, mem::layout().heap_base + 2 * kMiB);
     CHECK_EQ(mi.type, kTypeFree);
     CHECK_EQ(mi.perm, 0u);
     teardown();
@@ -194,7 +194,7 @@ NXTEST(query_memory_heap_and_gap) {
 NXTEST(set_permission_read_only_then_fault) {
     setup();
     CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
-    const uint64_t base = mem::kHeapBase;
+    const uint64_t base = mem::layout().heap_base;
     *word_at(base) = 0x1234u;
     CHECK_EQ(touch(base, true), 1);
 
@@ -212,13 +212,13 @@ NXTEST(set_permission_read_only_then_fault) {
 NXTEST(set_permission_errors) {
     setup();
     CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
-    const uint64_t base = mem::kHeapBase;
+    const uint64_t base = mem::layout().heap_base;
     CHECK_EQ(svc(0x02, base + 1, kPg, 3).rc, kRcCc01);    // misaligned address
     CHECK_EQ(svc(0x02, base, 0, 3).rc, kRcCa01);          // zero size
     CHECK_EQ(svc(0x02, base, 0x800, 3).rc, kRcCa01);      // misaligned size
     CHECK_EQ(svc(0x02, base, kPg, 4).rc, kRcD801);        // execute only
     CHECK_EQ(svc(0x02, base, kPg, 2).rc, kRcD801);        // write only
-    CHECK_EQ(svc(0x02, mem::kHeapBase + 4 * kMiB, kPg, 1).rc, kRcD401);  // beyond the committed heap
+    CHECK_EQ(svc(0x02, mem::layout().heap_base + 4 * kMiB, kPg, 1).rc, kRcD401);  // beyond the committed heap
     CHECK_EQ(svc(0x02, mem::kMainBase, kPg, 3).rc, kRcD401);             // not heap or stack memory
     teardown();
 }
@@ -226,7 +226,7 @@ NXTEST(set_permission_errors) {
 NXTEST(set_memory_attribute_mask_checks) {
     setup();
     CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
-    const uint64_t base = mem::kHeapBase;
+    const uint64_t base = mem::layout().heap_base;
     CHECK_EQ(svc(0x03, base, kPg, 8, 8).rc, 0u);
     CHECK_EQ(svc(0x03, base, kPg, 8, 0).rc, 0u);
     CHECK_EQ(svc(0x03, base, kPg, 1, 0).rc, 0xE801u);      // unsupported bit: InvalidCombination (mesosphere)
@@ -241,8 +241,8 @@ NXTEST(set_memory_attribute_mask_checks) {
 NXTEST(map_unmap_round_trip) {
     setup();
     CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
-    const uint64_t src = mem::kHeapBase;
-    const uint64_t dst = mem::kStackBase + 0x10000;
+    const uint64_t src = mem::layout().heap_base;
+    const uint64_t dst = mem::layout().stack_base + 0x10000;
     for (uint32_t i = 0; i < 16; i++) word_at(src)[i] = 0xA0000000u + i;
 
     Call r = svc(0x04, dst, src, 2 * kPg);
@@ -271,8 +271,8 @@ NXTEST(map_unmap_round_trip) {
 NXTEST(unmap_restores_code_data_source) {
     setup();
     CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
-    const uint64_t src = mem::kHeapBase + kMiB;
-    const uint64_t dst = mem::kStackBase + 0x40000;
+    const uint64_t src = mem::layout().heap_base + kMiB;
+    const uint64_t dst = mem::layout().stack_base + 0x40000;
     mem::vm_set(src, 2 * kPg, mem::kMemCodeData, 3);
     CHECK_EQ(query(src).type, uint32_t(mem::kMemCodeData));
     CHECK_EQ(svc(0x04, dst, src, 2 * kPg).rc, 0u);
@@ -289,12 +289,12 @@ NXTEST(unmap_restores_code_data_source) {
 NXTEST(map_memory_errors) {
     setup();
     CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
-    const uint64_t src = mem::kHeapBase;
-    const uint64_t dst = mem::kStackBase;
-    CHECK_EQ(svc(0x04, mem::kHeapBase + kMiB, src, kPg).rc, kRcD401);            // destination not in the stack region
-    CHECK_EQ(svc(0x04, dst, mem::kStackBase, kPg).rc, kRcD401);                  // source not in the heap
-    CHECK_EQ(svc(0x04, dst, mem::kHeapBase + 4 * kMiB, kPg).rc, kRcD401);        // source beyond the heap
-    CHECK_EQ(svc(0x04, mem::kStackBase + mem::kStackSize, src, kPg).rc, kRcD401);  // destination past the stack region
+    const uint64_t src = mem::layout().heap_base;
+    const uint64_t dst = mem::layout().stack_base;
+    CHECK_EQ(svc(0x04, mem::layout().heap_base + kMiB, src, kPg).rc, kRcD401);            // destination not in the stack region
+    CHECK_EQ(svc(0x04, dst, mem::layout().stack_base, kPg).rc, kRcD401);         // source not in the heap
+    CHECK_EQ(svc(0x04, dst, mem::layout().heap_base + 4 * kMiB, kPg).rc, kRcD401);        // source beyond the heap
+    CHECK_EQ(svc(0x04, mem::layout().stack_base + mem::kStackSize, src, kPg).rc, kRcD401);  // destination past the stack region
     CHECK_EQ(svc(0x04, dst + 1, src, kPg).rc, kRcCc01);
     CHECK_EQ(svc(0x04, dst, src, 0).rc, kRcCa01);
     CHECK_EQ(svc(0x04, dst, src, 0x800).rc, kRcCa01);
@@ -306,12 +306,12 @@ NXTEST(map_memory_errors) {
 NXTEST(map_partial_unmap_and_unknown_pair) {
     setup();
     CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
-    const uint64_t src = mem::kHeapBase;
-    const uint64_t dst = mem::kStackBase + 0x20000;
+    const uint64_t src = mem::layout().heap_base;
+    const uint64_t dst = mem::layout().stack_base + 0x20000;
     CHECK_EQ(svc(0x04, dst, src, 2 * kPg).rc, 0u);
 
     // No mapping of this pair: an unknown pair, and a middle piece that is neither a prefix nor a suffix.
-    CHECK_EQ(svc(0x05, mem::kStackBase + 0x80000, mem::kHeapBase + 0x10000, kPg).rc, kRcD401);
+    CHECK_EQ(svc(0x05, mem::layout().stack_base + 0x80000, mem::layout().heap_base + 0x10000, kPg).rc, kRcD401);
     CHECK_EQ(svc(0x05, dst + kPg, src, kPg).rc, kRcD401);
 
     // The last page first (suffix), then the first page (prefix). The record shrinks each time.
@@ -337,7 +337,7 @@ NXTEST(shared_memory_create_map_unmap_keeps_content) {
     host[0] = 0xCAFE0001u;
     host[1024] = 0x1111u;  // offset 0x1000
 
-    const uint64_t addr = mem::kAliasBase + 0x10000;
+    const uint64_t addr = mem::layout().alias_base + 0x10000;
     r = svc(0x13, h, addr, 0x2000, 3);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(word_at(addr)[0], 0xCAFE0001u);  // the guest sees what the service wrote
@@ -363,7 +363,7 @@ NXTEST(create_shared_memory_zero_size) {
 NXTEST(transfer_memory_create_map_unmap) {
     setup();
     CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
-    const uint64_t owner = mem::kHeapBase + 0x1000;
+    const uint64_t owner = mem::layout().heap_base + 0x1000;
     word_at(owner)[0] = 0xD00D0001u;
 
     Call r = svc(0x15, 0, owner, 0x1000, 3);  // x1 addr, x2 size, w3 perm
@@ -371,7 +371,7 @@ NXTEST(transfer_memory_create_map_unmap) {
     const uint32_t h = static_cast<uint32_t>(r.x1);
     CHECK(h != 0);
 
-    const uint64_t addr = mem::kAliasBase + 0x20000;
+    const uint64_t addr = mem::layout().alias_base + 0x20000;
     r = svc(0x51, h, addr, 0x1000, 3);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(word_at(addr)[0], 0xD00D0001u);
@@ -389,13 +389,13 @@ NXTEST(transfer_memory_create_map_unmap) {
 
 NXTEST(invalid_handles_and_unmapped_views) {
     setup();
-    const uint64_t addr = mem::kAliasBase + 0x10000;
+    const uint64_t addr = mem::layout().alias_base + 0x10000;
     CHECK_EQ(svc(0x13, 0xDEAD, addr, 0x1000, 3).rc, kRcE401);
     CHECK_EQ(svc(0x14, 0xDEAD, addr, 0x1000).rc, kRcE401);
     CHECK_EQ(svc(0x51, 0xDEAD, addr, 0x1000, 3).rc, kRcE401);
 
     // A transfer-memory handle is not a shared-memory handle.
-    Call r = svc(0x15, 0, mem::kHeapBase, 0x1000, 3);
+    Call r = svc(0x15, 0, mem::layout().heap_base, 0x1000, 3);
     CHECK_EQ(r.rc, 0u);
     const uint32_t th = static_cast<uint32_t>(r.x1);
     CHECK_EQ(svc(0x13, th, addr, 0x1000, 3).rc, kRcE401);
@@ -405,7 +405,7 @@ NXTEST(invalid_handles_and_unmapped_views) {
 
 NXTEST(map_physical_memory_commit_write_unmap) {
     setup();
-    const uint64_t addr = mem::kAliasBase + 0x40000;
+    const uint64_t addr = mem::layout().alias_base + 0x40000;
     CHECK_EQ(svc(0x2C, addr, 0x2000).rc, 0u);
     *word_at(addr) = 0x5A5Au;
     *word_at(addr + kPg) = 0xA5A5u;
@@ -426,11 +426,11 @@ NXTEST(map_physical_memory_commit_write_unmap) {
 
 NXTEST(map_physical_memory_errors) {
     setup();
-    const uint64_t addr = mem::kAliasBase + 0x40000;
+    const uint64_t addr = mem::layout().alias_base + 0x40000;
     CHECK_EQ(svc(0x2C, addr + 1, kPg).rc, kRcCc01);
     CHECK_EQ(svc(0x2C, addr, 0).rc, kRcCa01);
     CHECK_EQ(svc(0x2C, addr, 0x800).rc, kRcCa01);
-    CHECK_EQ(svc(0x2C, mem::kHeapBase, kPg).rc, kRcD401);  // outside the alias region
+    CHECK_EQ(svc(0x2C, mem::layout().heap_base, kPg).rc, kRcD401);  // outside the alias region
     CHECK_EQ(svc(0x2D, addr, kPg).rc, kRcD401);            // never mapped
     teardown();
 }
@@ -438,7 +438,7 @@ NXTEST(map_physical_memory_errors) {
 NXTEST(flush_calls_return_zero) {
     setup();
     CHECK_EQ(svc(0x2A).rc, 0u);
-    CHECK_EQ(svc(0x2B, mem::kHeapBase, kPg).rc, 0u);
+    CHECK_EQ(svc(0x2B, mem::layout().heap_base, kPg).rc, 0u);
     teardown();
 }
 

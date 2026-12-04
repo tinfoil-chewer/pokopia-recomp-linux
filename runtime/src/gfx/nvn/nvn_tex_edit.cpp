@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Texture pixel edit hook (nxrt/tex_edit.h): storage of the hooks, the edited data kept in memory, the background rebuild after a change.
 // prepare_texture (nvn_texdata.cpp) does the decode, the host edit and the encode; this file decides when.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -72,19 +74,34 @@ bool hooks_copy(gfx::TexEditHooks& h) {
 
 // The host's match on the game's storage, under SEH (a page the game unmapped must not take the process down).
 uint64_t match_guarded(const gfx::TexEditHooks& h, const gfx::TexEditReq& r) {
+#ifdef _WIN32
     __try {
         return h.match(r, h.user);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
+#else
+    (void)h;
+    (void)r;
+    NXLOG_E(kTag, "fault-isolated texture-edit matching is unavailable on POSIX");
+    return 0;
+#endif
 }
 
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out) {
+#ifdef _WIN32
     __try {
         return prepare_texture(t, caps, out);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+#else
+    (void)t;
+    (void)caps;
+    out.error = "fault-isolated texture-edit preparation is unavailable on POSIX";
+    NXLOG_E(kTag, "%s", out.error.c_str());
+    return false;
+#endif
 }
 
 bool candidate(const Texture& t, void*) {
@@ -122,7 +139,7 @@ void rebuild_once() {
         const gfx::DeviceFeatures& f = gpu::device().features();
         caps.bc = f.bc;
         caps.astc = f.astc_ldr;
-        caps.bc7_transcode = true;
+        caps.bc7_transcode = kTextureBc7Encoder;
         caps_ok = true;
     }
     std::vector<Texture*> dirty;
@@ -163,7 +180,9 @@ void worker_main() {
         s.cv_work.wait(lk, [&] { return s.want_rebuild; });
         s.want_rebuild = false;
         lk.unlock();
+#ifdef _WIN32
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
         rebuild_once();
         lk.lock();
     }
@@ -253,6 +272,12 @@ namespace nxrt::gfx {
 
 void set_texture_edit(const TexEditHooks* hooks) {
     using namespace nxrt::nvn::be;
+#ifndef _WIN32
+    if (hooks && hooks->match) {
+        NXLOG_E(kTag, "texture-edit hooks require fault-isolated background reads, unavailable on POSIX");
+        return;
+    }
+#endif
     State& s = S();
     {
         std::lock_guard<std::mutex> lk(s.mu);

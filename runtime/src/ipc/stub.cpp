@@ -2,7 +2,6 @@
 // Stub services: every command is logged and answered with kernel::kStubService (see include/nxrt/ipc.h).
 #include <cstdio>
 
-#include "nxrt/config.h"
 #include "nxrt/ipc.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
@@ -11,13 +10,15 @@ namespace nxrt::ipc {
 
 namespace detail {
 uint64_t note_unhandled(Service& s, uint32_t cmd);   // ipc.cpp: counts the command, returns the per-(service, cmd) count
+uint32_t unimplemented_result();
 }  // namespace detail
 
 uint32_t StubService::handle(Request& req, Response&) {
     // Bring-up probe ([ipc] stub_result / NXRT_IPC_STUB_RESULT): the Result every stub command answers. The default is the recognisable
     // kStubService; 0 makes a stub "succeed" with an empty reply so the boot goes on past the first refused command and lists the next
     // ones (the guest then reads zeros for every output, so what follows is only a map of which services it asks for, in what order).
-    static const uint32_t answer = static_cast<uint32_t>(config_get_int("ipc", "stub_result", kernel::kStubService));
+    // POSIX refuses that zero-result probe.
+    static const uint32_t answer = detail::unimplemented_result();
     const uint64_t n = detail::note_unhandled(*this, req.cmd);
     // Logged at Warn once per (service, command); the end-of-run summary has the counts.
     if (n == 1) {

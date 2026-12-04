@@ -16,13 +16,25 @@ copy under the build folder; the checkout in third_party stays untouched. The Ry
              SpvInstruction array1FloatType = context.TypeArray(context.TypeFP32(), context.Constant(context.TypeU32(), 1));
  
              SpvInstruction perVertexStructType = context.TypeStruct(true, vec4FloatType, floatType, array8FloatType, array1FloatType);
-@@ -508,6 +508,11 @@
+@@ -508,6 +508,23 @@
                  (builtIn, varType) = IoMap.GetSpirvBuiltIn(ioVariable);
                  isBuiltIn = true;
  
 +                if (ioVariable == IoVariable.SampleId)
 +                {
 +                    context.AddCapability(Capability.SampleRateShading);
++                }
++                else if (builtIn is BuiltIn.BaseVertex or BuiltIn.BaseInstance or BuiltIn.DrawIndex)
++                {
++                    context.AddCapability(Capability.DrawParameters);
++                }
++                else if (builtIn == BuiltIn.SubgroupLocalInvocationId)
++                {
++                    context.AddCapability(Capability.GroupNonUniform);
++                }
++                else if (builtIn is BuiltIn.SubgroupEqMask or BuiltIn.SubgroupGeMask or BuiltIn.SubgroupGtMask or BuiltIn.SubgroupLeMask or BuiltIn.SubgroupLtMask)
++                {
++                    context.AddCapability(Capability.GroupNonUniformBallot);
 +                }
 +
                  if (varType == AggregateType.Invalid)

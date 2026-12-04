@@ -47,10 +47,11 @@ int64_t mono_ns() {
 
 std::atomic<uint64_t> g_seq{0};
 uint64_t next_addr() { return 0x7100010000ull + 16 * ++g_seq; }      // fake guest code address, never dereferenced
-uint64_t next_stack_top() { return 0x7C00100000ull + 0x10000 * ++g_seq; }  // fake guest stack top, never touched by host code
+uint64_t next_stack_top() { return mem::layout().stack_base + 0x100000 + 0x10000 * ++g_seq; }  // fake stack, never touched
 
 bool in_kernel_region(uint64_t a, uint64_t n) {
-    return a >= mem::kKernelBase && n <= mem::kKernelSize && a - mem::kKernelBase <= mem::kKernelSize - n;
+    const auto base = mem::layout().kernel_base;
+    return a >= base && n <= mem::kKernelSize && a - base <= mem::kKernelSize - n;
 }
 
 void begin() {
@@ -616,7 +617,8 @@ NXTEST(main_thread_adopt_on_host_thread) {
             cur_ok = 1;
             const uint64_t top = me->stack_top;
             name_ok = me->name == "main" ? 1 : 0;
-            stack_ok = (top > mem::kKernelBase && top <= mem::kKernelBase + mem::kKernelSize) ? 1 : 0;
+            const auto base = mem::layout().kernel_base;
+            stack_ok = (top > base && top <= base + mem::kKernelSize) ? 1 : 0;
             const mem::VmInfo vi = mem::vm_query(top - 0x100000);
             vm_ok = vi.state == mem::kMemStack ? 1 : 0;
             for (const auto& r : nxrt::diag_threads())

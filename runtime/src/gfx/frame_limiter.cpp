@@ -5,14 +5,20 @@
 
 #include "nxrt/log.h"
 
+#ifdef _WIN32
 #include <windows.h>
-#include <emmintrin.h>  // _mm_pause
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -33,7 +39,9 @@ struct FrameLimiter::Impl {
     std::atomic<double> target_fps{0.0};
     std::atomic<FrameLimiter::PreFrameFn> pre_fn{nullptr};
     std::atomic<void*> pre_user{nullptr};
+#ifdef _WIN32
     HANDLE timer = nullptr;  // high-resolution waitable timer; null means the Sleep(1) coarse wait
+#endif
 
     // Guards the state below. begin_frame holds it only for bookkeeping, never during the wait.
     std::mutex mu;
@@ -71,6 +79,7 @@ struct FrameLimiter::Impl {
     // The timer is per thread: the main and render threads can both pace on one limiter, and a shared auto-reset timer wakes only one
     // waiter, leaving the other blocked for good (the window-play hang at frame 4). The wait is also bounded so a lost signal can't hang.
     bool coarse_wait_timer(uint64_t coarse_ns) {
+#ifdef _WIN32
         thread_local HANDLE tl_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!tl_timer) return false;
         LARGE_INTEGER due;
@@ -84,6 +93,14 @@ struct FrameLimiter::Impl {
         const double over = woke > requested ? static_cast<double>(woke - requested) : 0.0;
         overshoot_ema_ns = overshoot_ema_ns * 0.875 + over * 0.125;
         return true;
+#else
+        const uint64_t requested = FrameLimiter::now_ns() + coarse_ns;
+        std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::nanoseconds(requested)));
+        const uint64_t woke = FrameLimiter::now_ns();
+        const double over = woke > requested ? static_cast<double>(woke - requested) : 0.0;
+        overshoot_ema_ns = overshoot_ema_ns * 0.875 + over * 0.125;
+        return true;
+#endif
     }
 
     // Returns once the monotonic clock has reached target (absolute ns).
@@ -93,6 +110,7 @@ struct FrameLimiter::Impl {
             if (t >= target) return;
             const uint64_t remaining = target - t;
             if (remaining > margin_ns()) {
+#ifdef _WIN32
                 if (timer) {
                     if (coarse_wait_timer(remaining - margin_ns())) continue;
                     // The timer call failed: spin the rest.
@@ -100,19 +118,35 @@ struct FrameLimiter::Impl {
                     Sleep(1);  // fallback when no high-resolution timer exists; no timeBeginPeriod
                     continue;
                 }
+#else
+                coarse_wait_timer(remaining - margin_ns());
+                continue;
+#endif
             }
-            while (FrameLimiter::now_ns() < target) _mm_pause();
+            while (FrameLimiter::now_ns() < target) {
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#elif defined(__aarch64__)
+                __asm__ volatile("yield");
+#else
+                std::this_thread::yield();
+#endif
+            }
             return;
         }
     }
 };
 
 FrameLimiter::FrameLimiter() : impl_(new Impl) {
+#ifdef _WIN32
     impl_->timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
 }
 
 FrameLimiter::~FrameLimiter() {
+#ifdef _WIN32
     if (impl_->timer) CloseHandle(impl_->timer);
+#endif
     delete impl_;
 }
 
@@ -270,6 +304,7 @@ uint64_t FrameLimiter::last_late_ns() const {
 }
 
 uint64_t FrameLimiter::now_ns() {
+#ifdef _WIN32
     static const uint64_t freq = [] {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
@@ -280,6 +315,10 @@ uint64_t FrameLimiter::now_ns() {
     const uint64_t q = static_cast<uint64_t>(c.QuadPart);
     // Split so the multiplication cannot overflow: (q % freq) < freq, so the product stays below 1e9 * freq.
     return (q / freq) * 1000000000ull + ((q % freq) * 1000000000ull) / freq;
+#else
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
 }
 
 double suggest_vrr_cap(double refresh_hz) {

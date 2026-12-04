@@ -51,15 +51,16 @@ enum Stage { kVertex = 0, kFragment = 1, kGeometry = 2, kTessCtl = 3, kTessEval 
 
 struct GState {
     const ShaderInfo* stage[6] = {};
+    bool device_refused[6] = {};
     struct Bind { uint64_t addr = 0, size = 0; };
-    Bind vtx[16], ubo[6][16], ssbo[6][16], xfb[4];
+    Bind vtx[kVertexSlots], ubo[6][16], ssbo[6][16], xfb[4];
     uint64_t tex[6][64] = {};
     uint64_t img[6][16] = {};
     Ref<TexturePool> tpool;
     Ref<SamplerPool> spool;
-    VertexAttribInfo attr[16];
+    VertexAttribInfo attr[kVertexSlots];
     uint32_t attr_count = 0;
-    VertexStreamInfo stream[16];
+    VertexStreamInfo stream[kVertexSlots];
     uint32_t stream_count = 0;
     BlendInfo blend[8];
     ColorInfo color;
@@ -109,6 +110,8 @@ struct Target {
 
 struct Pass {
     bool open = false;
+    uint8_t ordered_color = 0;
+    VkImageView ordered_view = VK_NULL_HANDLE;
     uint32_t ncolor = 0;
     Target color[8];
     Target depth;
@@ -194,7 +197,7 @@ VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 VkPrimitiveTopology g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 bool g_restart = false, g_restart_valid = false;
 uint32_t g_key_attr_count = 0;
-uint8_t g_key_binding[16] = {};
+uint8_t g_key_binding[kVertexSlots] = {};
 // Occlusion counter (NVN_COUNTER_TYPE_SAMPLES_PASSED): ResetCounter starts a Vulkan occlusion query outside any pass; it stays active across
 // the passes that follow (the console counts continuously); ReportCounter ends it and copies its 64-bit result into the report.
 constexpr uint32_t kOccSlots = 256;
@@ -448,7 +451,8 @@ void end_pass(bool to_pass = false) {
             for (const PendingWrite& w : g_pending) if (w.tex.get() == t) return;
             g_pending.push_back({Ref<Texture>::share(t), l});
         };
-        for (uint32_t i = 0; i < P.ncolor; ++i) remember(P.color[i].tex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        for (uint32_t i = 0; i < P.ncolor; ++i)
+            remember(P.color[i].tex, P.ordered_color ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         if (!P.depth_ro) remember(P.depth.tex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     } else {
         memory_barrier(F->cb);
@@ -525,12 +529,13 @@ float attach_targets(bool fix) {
 }
 
 // Starts a pass on the current render targets if none is open for them. False when there is nothing to render to.
-bool ensure_pass(bool depth_ro = false) {
-    if (P.open && targets_match() && P.depth_ro == depth_ro) return true;
+bool ensure_pass(bool depth_ro = false, uint8_t ordered_color = 0) {
+    if (P.open && targets_match() && P.depth_ro == depth_ro && P.ordered_color == ordered_color) return true;
     end_pass(true);
+    const VkImageLayout color_layout = ordered_color ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (!g_pending.empty()) {
         bool conflict = false;
-        for (uint32_t i = 0; i < S.ncolor && !conflict; ++i) conflict = pending_conflict(S.color_tex[i].get(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        for (uint32_t i = 0; i < S.ncolor && !conflict; ++i) conflict = pending_conflict(S.color_tex[i].get(), color_layout);
         if (!conflict && S.depth_tex)
             conflict = pending_conflict(S.depth_tex.get(), depth_ro ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         if (conflict) {
@@ -543,6 +548,7 @@ bool ensure_pass(bool depth_ro = false) {
     g_pass_verts = 0;
     const float pass_scale = attach_targets(true);
     P = Pass();
+    P.ordered_color = ordered_color;
     P.depth_ro = depth_ro;
     P.scale = pass_scale;
     VkRenderingAttachmentInfo colors[8] = {};
@@ -557,15 +563,17 @@ bool ensure_pass(bool depth_ro = false) {
         P.color[i] = make_target(t, S.color_view[i], S.color_has_view[i]);
         if (!t || !tex_gpu(t)) continue;
         const bool fresh = tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED;
-        tex_transition(t, *F, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        tex_transition(t, *F, color_layout);
         tex_mark_gpu_written(t);
-        VkImageView v = tex_attachment_view(t, P.color[i].level, P.color[i].layer, P.color[i].layers, P.color[i].view_format);
+        VkImageView v = tex_attachment_view(t, P.color[i].level, P.color[i].layer, P.color[i].layers,
+                                           P.color[i].view_format, ordered_color != 0);
         if (!v) continue;
         colors[i].imageView = v;
-        colors[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colors[i].imageLayout = color_layout;
         colors[i].loadOp = fresh ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        P.color_fmt[i] = tex_attachment_format(t, P.color[i].view_format);
+        P.color_fmt[i] = tex_attachment_format(t, P.color[i].view_format, ordered_color != 0);
+        if (ordered_color) P.ordered_view = v;
         const VkExtent3D e = tex_image_extent(t, P.color[i].level);
         extent.width = std::min(extent.width, e.width);
         extent.height = std::min(extent.height, e.height);
@@ -1560,6 +1568,15 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
             binfo.push_back(bi);
             w.pBufferInfo = &binfo.back();
             mix(reinterpret_cast<uint64_t>(bi.buffer)); mix(bi.offset); mix(bi.range);
+        } else if (d.type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+            if (!pl.ordered_color || !P.ordered_color || !P.ordered_view) {
+                note_unsupported("input attachment without an admitted ordered color pass");
+                return VK_NULL_HANDLE;
+            }
+            iinfo.push_back({VK_NULL_HANDLE, P.ordered_view, VK_IMAGE_LAYOUT_GENERAL});
+            w.pImageInfo = &iinfo.back();
+            mix(reinterpret_cast<uint64_t>(P.ordered_view));
+            mix(VK_IMAGE_LAYOUT_GENERAL);
         } else if (d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
             VkDescriptorImageInfo ii = {dummy_sampler(), dummy_view(view_type_for(b), b.image.depth), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             TexResolved r = resolve_texture(d);
@@ -1765,12 +1782,17 @@ void support_for_draw(const ProgLayout& pl, bool compute) {
     g_draw_support = u;
 }
 
-void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
+bool bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
     for (uint32_t set = 0; set < 4; ++set) {
         if (!pl.has_set[set]) continue;
         VkDescriptorSet ds = build_set(pl, set);
-        if (ds) vkCmdBindDescriptorSets(F->cb, bp, pl.layout, set, 1, &ds, 0, nullptr);
+        if (!ds) {
+            NXLOG_E(kTag, "descriptor set %u unavailable; shader execution refused", set);
+            return false;
+        }
+        vkCmdBindDescriptorSets(F->cb, bp, pl.layout, set, 1, &ds, 0, nullptr);
     }
+    return true;
 }
 
 // ---- draws -------------------------------------------------------------------------------------------------------------------
@@ -1789,21 +1811,24 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     // attributes: those the vertex shader reads. An input array takes one location per element. A location the game did not set up
     // (no attribute, or a disabled one) still has to exist in the pipeline; it reads (0, 0, 0, 1) from a dummy binding.
     struct Missing { uint32_t location; ScalarType type; };
-    Missing missing[32];
+    Missing missing[kVertexSlots];
     uint32_t nmissing = 0;
     for (const ShaderIo& in : vs->refl.inputs) {
         const uint32_t elems = in.array ? in.array : 1;
         for (uint32_t e = 0; e < elems; ++e) {
             const uint32_t loc = in.location + e;
-            if (loc >= 32) break;
+            if (loc >= kVertexSlots) {
+                note_unsupported("vertex attribute location exceeds the NVN2 ABI");
+                return false;
+            }
             VkFormat f = VK_FORMAT_UNDEFINED;
             const VertexAttribInfo* a = nullptr;
-            if (loc < S.attr_count && loc < 16) {
+            if (loc < S.attr_count) {
                 a = &S.attr[loc];
                 f = vertex_format(a->format);
             }
             if (f == VK_FORMAT_UNDEFINED) {
-                if (nmissing < 32) missing[nmissing++] = {loc, in.type};
+                if (nmissing < kVertexSlots) missing[nmissing++] = {loc, in.type};
                 continue;
             }
             // a float input fed by an integer attribute gets the raw bits: the integer format stays and the pipeline patches the shader
@@ -1811,10 +1836,13 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
             if (in.type == ScalarType::Float && is_int_format(f) && g_xfb_active) f = scaled_for(f);
             else if ((in.type == ScalarType::Uint || in.type == ScalarType::Sint) && !is_int_format(f))
                 log_once("attr-type-mismatch", "a vertex attribute with a float format feeds an integer shader input (needs a SPIR-V variant)");
-            if (key.attr_count >= 16) break;
+            if (key.attr_count >= kVertexSlots) {
+                note_unsupported("vertex attribute count exceeds the NVN2 ABI");
+                return false;
+            }
             KeyAttr& k = key.attr[key.attr_count++];
             k.location = static_cast<uint8_t>(loc);
-            k.binding = static_cast<uint8_t>(a->stream & 15);
+            k.binding = static_cast<uint8_t>(a->stream & (kVertexSlots - 1));
             k.offset = static_cast<uint16_t>(a->relative_offset);
             k.format = f;
             key.binding_instance[k.binding] = S.stream[k.binding].divisor > 0 ? 1 : 0;
@@ -1824,11 +1852,12 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         uint32_t used = 0;
         for (uint32_t i = 0; i < key.attr_count; ++i) used |= 1u << key.attr[i].binding;
         uint32_t free_binding = 0;
-        while (free_binding < 16 && (used >> free_binding & 1)) ++free_binding;
-        if (free_binding < 16) {
+        const uint32_t bindings = std::min(kVertexSlots, device().properties().limits.maxVertexInputBindings);
+        while (free_binding < bindings && (used >> free_binding & 1)) ++free_binding;
+        if (free_binding < bindings) {
             key.dummy_binding = static_cast<uint8_t>(free_binding + 1);
             key.binding_instance[free_binding] = 0;
-            for (uint32_t i = 0; i < nmissing && key.attr_count < 16; ++i) {
+            for (uint32_t i = 0; i < nmissing && key.attr_count < kVertexSlots; ++i) {
                 KeyAttr& k = key.attr[key.attr_count++];
                 k.location = static_cast<uint8_t>(missing[i].location);
                 k.binding = static_cast<uint8_t>(free_binding);
@@ -1836,9 +1865,14 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
                 k.offset = is_float ? 0 : 16;
                 k.format = is_float ? VK_FORMAT_R32G32B32A32_SFLOAT : (missing[i].type == ScalarType::Uint ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SINT);
             }
+        } else {
+            note_unsupported("no native vertex binding remains for default attributes");
+            return false;
         }
     }
+    if (!vertex_inputs_supported(key)) return false;
     key.color_count = P.ncolor;
+    key.ordered_color = P.ordered_color;
     if (!P.ncolor && S.stage[kFragment] && !S.stage[kFragment]->refl.outputs.empty()) key.no_out = 1;   // a depth-only pass: no outputs
     if (!key.no_out && device().features().dynamic_rendering_unused_attachments) {
         // the fragment shader may write outputs the pass has no attachment for: they are listed as unused (format UNDEFINED)
@@ -2142,6 +2176,8 @@ const ShaderInfo* passthrough_tcs_for(const ShaderInfo* vs, const ShaderInfo* te
 const ShaderInfo* tcs_now() { return S.stage[kTessCtl] ? S.stage[kTessCtl] : g_gen_tcs; }
 
 bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out) {
+    for (int stage = 0; stage < kCompute; ++stage)
+        if (S.device_refused[stage]) return false;
     const ShaderInfo* vs = S.stage[kVertex];
     if (!vs) { log_once("draw-no-vs", "draw without a vertex shader skipped"); return false; }
     if (!S.render_enable) return false;
@@ -2171,6 +2207,37 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     const ProgLayout* pl = g_pl;
     if (!pl) return false;
+    uint8_t ordered_color = 0;
+    if (pl->ordered_color) {
+        if (!device().features().dynamic_rendering_local_read) {
+            note_unsupported("ordered color requires enabled dynamic rendering local read; classic NVN execution is unverified");
+            return false;
+        }
+        Texture* target = S.ncolor == 1 ? S.color_tex[0].get() : nullptr;
+        const Target view = make_target(target, S.color_view[0], S.color_has_view[0]);
+        if (!target || S.depth_tex || target->b.target != NVN_TEXTURE_TARGET_2D || target->b.samples > 1 ||
+            view.layers != 1 || g_xfb_active || extras::temporal_wanted() || extras::hdr_scene_active()) {
+            note_unsupported("ordered color requires one single-sample 2D layer without depth, stream-out or postprocessing");
+            return false;
+        }
+        if (!tex_gpu_attachment(target) || !tex_has_input_attachment(target)) {
+            note_unsupported("ordered color target lacks native input attachment usage");
+            return false;
+        }
+        const auto* fs = S.stage[kFragment];
+        const auto format = tex_attachment_format(target, view.view_format, true);
+        const auto component = fs->refl.bindings.front().image.component;
+        const bool integer = vk_format_is_integer(format), signed_int = vk_format_is_signed_int(format);
+        if (fs->refl.outputs.size() != 1 || fs->refl.outputs[0].location != 0 ||
+            fs->refl.outputs[0].type != component ||
+            (component == ScalarType::Float ? integer :
+             component == ScalarType::Sint ? (!integer || !signed_int) :
+             component == ScalarType::Uint ? (!integer || signed_int) : true)) {
+            note_unsupported("ordered color shader input/output numeric class does not match the attachment");
+            return false;
+        }
+        ordered_color = 1;
+    }
     if (extras::temporal_wanted()) temporal_gbuffer_note();
     if (g_dirty & (kDesc | kPipe)) {
         g_prog_writes = false;
@@ -2195,12 +2262,12 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         scene_upscale_for_draw(*pl);
     }
     if (g_fb_seen || (g_dirty & (kDesc | kPipe))) feedback_prepare(*pl);
-    if (!ensure_pass(g_want_depth_ro)) { log_once("draw-no-target", "draw without a usable render target skipped"); return false; }
+    if (!ensure_pass(g_want_depth_ro, ordered_color)) { log_once("draw-no-target", "draw without a usable render target skipped"); return false; }
     if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
     const VkPrimitiveTopology topo = vk_topology(mode);
     if ((g_dirty & kPipe) || topo != g_pipe_topo || !g_pipe) {
         GraphicsKey key;
-        build_key(key, topo);
+        if (!build_key(key, topo)) return false;
         g_pipe = graphics_pipeline(key, *pl);
         g_pipe_xfb = key.xfb != 0;
         g_pipe_topo = topo;
@@ -2343,7 +2410,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     set_dynamic_state(g_dirty, topo, indexed, index_type);
     if (g_dirty & kDesc) {
         support_for_draw(*pl, false);
-        bind_sets(*pl, VK_PIPELINE_BIND_POINT_GRAPHICS);
+        if (!bind_sets(*pl, VK_PIPELINE_BIND_POINT_GRAPHICS)) return false;
     }
     if (pl->push_bytes && g_gen_tcs) {
         // the pass-through control shader's tessellation levels (NVN's fixed SetInner/OuterTessellationLevels), every draw: cheap, and
@@ -2742,7 +2809,10 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     const ShaderInfo* cs = S.stage[kCompute];
     TRACE("dispatch %u %u %u indirect %llx cs %s%s%s", x, y, z, static_cast<unsigned long long>(indirect), cs ? cs->hash.c_str() : "-",
           !cs && !g_cs_missing.empty() ? " missing " : "", !cs ? g_cs_missing.c_str() : "");
-    if (!cs) return;
+    if (!cs || S.device_refused[kCompute]) {
+        counters().dispatches_skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     const ShaderInfo* stages[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, cs};
     const ProgLayout* pl = prog_layout(stages);
     if (!pl) return;
@@ -2784,7 +2854,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     g_shadowing = compute_shadows_on();
     g_shadow_uses.clear();
     g_sh_barrier = g_sh_copied = false;
-    bind_sets(*pl, VK_PIPELINE_BIND_POINT_COMPUTE);
+    if (!bind_sets(*pl, VK_PIPELINE_BIND_POINT_COMPUTE)) return;
     if (g_sh_copied) {
         memory_barrier(F->cb);     // the copies into the shadows before the dispatch reads them
         gstamp("shadow in");
@@ -2967,6 +3037,12 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         }
     }
     if (!t || !tex_gpu(t)) return;
+#ifdef NXRT_PORTABLE_TEXTURE_CODEC
+    if (t->fmt && t->fmt->compressed && tex_vk_format(t) != t->fmt->vk) {
+        note_unsupported("raw buffer transfer of a portable decoded compressed texture (requires codec conversion)");
+        return;
+    }
+#endif
     end_pass();
     if (tex_scale(t) != 1.0f) {
         static int logged = 0;
@@ -3111,8 +3187,12 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
 
 // ---- the interpreter ----------------------------------------------------------------------------------------------------------
 void apply_bind_program(const P_BindProgram& p) {
-    for (int st = 0; st < 6; ++st)
-        if (p.stages & (1u << st)) S.stage[st] = p.program ? p.program->stage[st] : nullptr;
+    for (int st = 0; st < 6; ++st) {
+        if (p.stages & (1u << st)) {
+            S.stage[st] = p.program ? p.program->stage[st] : nullptr;
+            S.device_refused[st] = p.program && p.program->device_refused;
+        }
+    }
     if (g_trace && (p.stages & (1u << kCompute))) {
         g_cs_missing = (p.program && !p.program->stage[kCompute]) ? std::string(p.program->missing) : std::string();
         if (!g_cs_missing.empty()) TRACE("bind program: compute block(s) %s not in the shader cache", g_cs_missing.c_str());
@@ -3186,7 +3266,7 @@ void run_list(const CmdList& list, int depth) {
                 const NVNbufferRange* rg = reinterpret_cast<const NVNbufferRange*>(r.blob<P_BindBuffers>());
                 for (uint32_t i = 0; i < p.count; ++i) {
                     const uint32_t k = p.first + i;
-                    if (p.kind == kBufVertex && k < 16) S.vtx[k] = {rg[i].address, rg[i].size};
+                    if (p.kind == kBufVertex && k < kVertexSlots) S.vtx[k] = {rg[i].address, rg[i].size};
                     else if (p.kind == kBufUniform && p.stage < 6 && k < 16) S.ubo[p.stage][k] = {rg[i].address, rg[i].size};
                     else if (p.kind == kBufStorage && p.stage < 6 && k < 16) S.ssbo[p.stage][k] = {rg[i].address, rg[i].size};
                     else if (p.kind == kBufXfb && k < 4) S.xfb[k] = {rg[i].address, rg[i].size};
@@ -3210,14 +3290,14 @@ void run_list(const CmdList& list, int depth) {
             case Op::BindVertexAttribs: {
                 const auto& p = r.payload<P_BindVertexAttribs>();
                 const NVNvertexAttribState* a = reinterpret_cast<const NVNvertexAttribState*>(r.blob<P_BindVertexAttribs>());
-                S.attr_count = std::min<uint32_t>(p.count, 16);
+                S.attr_count = std::min<uint32_t>(p.count, kVertexSlots);
                 for (uint32_t i = 0; i < S.attr_count; ++i) S.attr[i] = decode(&a[i]);
                 break;
             }
             case Op::BindVertexStreams: {
                 const auto& p = r.payload<P_BindVertexStreams>();
                 const NVNvertexStreamState* a = reinterpret_cast<const NVNvertexStreamState*>(r.blob<P_BindVertexStreams>());
-                S.stream_count = std::min<uint32_t>(p.count, 16);
+                S.stream_count = std::min<uint32_t>(p.count, kVertexSlots);
                 for (uint32_t i = 0; i < S.stream_count; ++i) S.stream[i] = decode(&a[i]);
                 break;
             }

@@ -20,6 +20,23 @@ void add(const std::string& name, ipc::ServiceFactory f);
 // Convenience for "a service made of a command table": builds a Service named `name`, lets `setup` add its commands.
 std::shared_ptr<ipc::Service> make_iface(const char* name, const std::function<void(ipc::Service&)>& setup);
 
+// Opt-in buffer selection for checked POSIX services: retain a null/nonempty primary descriptor so validation can reject it.
+// Empty A/B descriptors still select X/C, as the legacy Request helpers do. These functions do not validate or borrow memory.
+inline ipc::Buffer input_buffer_for_access(const ipc::Request& req, size_t n) {
+#ifdef _WIN32
+    return req.in_buf(n);
+#else
+    return n < req.a.size() && (req.a[n].addr || req.a[n].size) ? req.a[n] : (n < req.x.size() ? req.x[n] : ipc::Buffer{});
+#endif
+}
+inline ipc::Buffer output_buffer_for_access(const ipc::Request& req, size_t n) {
+#ifdef _WIN32
+    return req.out_buf(n);
+#else
+    return n < req.b.size() && (req.b[n].addr || req.b[n].size) ? req.b[n] : (n < req.c.size() ? req.c[n] : ipc::Buffer{});
+#endif
+}
+
 // Forwards one stored vibration value to the sink registered with nxrt::hid::set_vibration_sink (input_source.cpp). npad_slot is the input
 // slot (0..9), hand 0 = left or the only device, 1 = right. Does nothing when no sink is registered.
 void vibration_dispatch(uint32_t npad_slot, int hand, const nxrt::hid::VibrationValue& v);
@@ -30,6 +47,7 @@ void register_time();        void time_reset();        // time.cpp        time:u
 void register_power();       void power_reset();       // power.cpp       apm, apm:p, apm:am, psm
 void register_logfault();    void logfault_reset();    // logfault.cpp    lm, fatal:u, fatal:p, err:u
 void register_am();          void am_reset();          // am.cpp          appletOE (appletAE)
+void aoc_reset();
 void register_acc();         void acc_reset();         // acc.cpp         acc:u0, acc:u1
 void register_hid();         void hid_reset();         // hid.cpp         hid
 void register_pl();          void pl_reset();          // pl.cpp          pl:u (pl:s)
@@ -40,9 +58,17 @@ void register_audio_out();   void audio_out_reset();   // audio_out.cpp   audout
 std::shared_ptr<ipc::Service> audio_out_manager();   std::shared_ptr<ipc::Service> audio_in_manager();   // for aud:u (Switch 2)
 void register_vi_nv();       void vi_nv_reset();       // vi_nv.cpp       vi:u (vi:m, vi:s), nvdrv (nvdrv:a, nvdrv:s)
 
+#ifndef _WIN32
+// synthetic_save.cpp: the opt-in account save namespace behind AM EnsureSaveData and fsp-srv OpenSaveDataFileSystem.
+uint32_t save_namespace_ensure(const std::shared_ptr<SaveNamespace>& saves, uint64_t uid_hi, uint64_t uid_lo);
+// `attr` is the 0x40-byte SaveDataAttribute; on success *out is the account save's IFileSystem.
+uint32_t save_namespace_mount(const std::shared_ptr<SaveNamespace>& saves, uint8_t space, const uint8_t* attr,
+                              std::shared_ptr<ipc::Service>* out);
+#endif
+
 // album.cpp: caps:su (photos saved as PNG into the album folder), registered by register_misc().
 std::shared_ptr<ipc::Service> make_screenshot_app();
-// The album folder: [album] dir (default "album"), a relative path taken from the exe's folder.
+// The album folder: [album] dir (default "album"), relative to the exe on Windows, the working directory on POSIX.
 std::filesystem::path album_dir();
 // Writes `width` x `height` linear RGBA8 pixels as a 24-bit PNG (alpha dropped). False, with the failing step in `err`, on error.
 bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uint32_t width, uint32_t height, std::string* err);

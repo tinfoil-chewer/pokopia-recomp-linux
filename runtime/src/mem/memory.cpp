@@ -254,6 +254,7 @@ void shutdown() {
 }
 
 bool initialised() { return g_inited.load(); }
+Layout layout() { return {}; }  // Windows retains its fixed default layout.
 
 // ---------------------------------------------------------------------------------------------------------------------
 // fixed mappings

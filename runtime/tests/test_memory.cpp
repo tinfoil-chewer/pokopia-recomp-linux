@@ -194,7 +194,7 @@ NXTEST(alloc_kernel_aligned_committed_and_disjoint) {
         CHECK(p != 0);
         if (!p) break;
         CHECK_EQ(p % align, 0ull);
-        CHECK(p >= mem::kKernelBase && p + size <= mem::kKernelBase + mem::kKernelSize);
+        CHECK(p >= mem::layout().kernel_base && p + size <= mem::layout().kernel_base + mem::kKernelSize);
         CHECK(mem::is_mapped(p, size));
         CHECK(touch(p, true));
         got.emplace_back(p, align_up(size, kPg));
@@ -221,10 +221,10 @@ NXTEST(heap_commit_counts_each_page_once) {
     CHECK_EQ(mem::heap_committed(), 3 * kPg);
     CHECK(mem::heap_decommit(0, kPg));
     CHECK_EQ(mem::heap_committed(), 2 * kPg);
-    CHECK(!touch(mem::kHeapBase, false));          // decommitted page faults
-    CHECK(touch(mem::kHeapBase + kPg, true));      // its neighbour does not
+    CHECK(!touch(mem::layout().heap_base, false));          // decommitted page faults
+    CHECK(touch(mem::layout().heap_base + kPg, true));      // its neighbour does not
     CHECK(mem::heap_commit(0, kPg));               // recommit brings it back, usable
-    CHECK(touch(mem::kHeapBase, true));
+    CHECK(touch(mem::layout().heap_base, true));
     CHECK_EQ(mem::heap_committed(), 3 * kPg);
     CHECK(!mem::heap_commit(kHeapSmall - kPg, 2 * kPg));  // runs past the section
     CHECK(mem::heap_commit(kHeapSmall - kPg, kPg));       // last page is fine
@@ -242,7 +242,7 @@ NXTEST(alias_commit_through_alias_view_is_seen_by_primary) {
     // Commit the range through the alias view itself, bypassing heap_commit.
     CHECK(VirtualAlloc(reinterpret_cast<void*>(a), static_cast<SIZE_T>(kGr), MEM_COMMIT, PAGE_READWRITE) != nullptr);
     word_at(a)[7] = 0xCAFE0001u;
-    CHECK_EQ(word_at(mem::kHeapBase)[7], 0xCAFE0001u);  // visible through the primary view
+    CHECK_EQ(word_at(mem::layout().heap_base)[7], 0xCAFE0001u);  // visible through the primary view
     CHECK_EQ(mem::heap_committed(), 0ull);              // the module counter only counts heap_commit
     CHECK(mem::heap_alias_unmap(a));
     mem::shutdown();
@@ -265,12 +265,12 @@ NXTEST(alias_sees_primary_writes_and_back) {
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     CHECK(mem::heap_commit(0, kGr));
-    uint32_t* prim = word_at(mem::kHeapBase);
+    uint32_t* prim = word_at(mem::layout().heap_base);
     for (uint32_t i = 0; i < 4096; i++) prim[i] = 0xA5A50000u + i;
 
     const uint64_t a = mem::heap_alias(0, kGr, 0, mem::Prot::RW);
     CHECK(a != 0);
-    CHECK(a >= mem::kAliasBase && a + kGr <= mem::kAliasBase + mem::kAliasSize);
+    CHECK(a >= mem::layout().alias_base && a + kGr <= mem::layout().alias_base + mem::kAliasSize);
     uint32_t* av = word_at(a);
     CHECK_EQ(av[0], 0xA5A50000u);
     CHECK_EQ(av[1000], 0xA5A50000u + 1000);
@@ -293,14 +293,14 @@ NXTEST(alias_of_nonzero_offset_maps_right_pages) {
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     CHECK(mem::heap_commit(kGr, kGr));  // second granule of the section
-    word_at(mem::kHeapBase + kGr)[0] = 0xBEEF0001u;
-    word_at(mem::kHeapBase + kGr + kPg)[0] = 0xBEEF0002u;
+    word_at(mem::layout().heap_base + kGr)[0] = 0xBEEF0001u;
+    word_at(mem::layout().heap_base + kGr + kPg)[0] = 0xBEEF0002u;
     const uint64_t a = mem::heap_alias(kGr, kGr, 0, mem::Prot::RW);
     CHECK(a != 0);
     CHECK_EQ(word_at(a)[0], 0xBEEF0001u);
     CHECK_EQ(word_at(a + kPg)[0], 0xBEEF0002u);
     word_at(a + 2 * kPg)[0] = 0xBEEF0003u;
-    CHECK_EQ(word_at(mem::kHeapBase + kGr + 2 * kPg)[0], 0xBEEF0003u);
+    CHECK_EQ(word_at(mem::layout().heap_base + kGr + 2 * kPg)[0], 0xBEEF0003u);
     CHECK(mem::heap_alias_unmap(a));
     mem::shutdown();
 }
@@ -310,7 +310,7 @@ NXTEST(unmapping_one_alias_keeps_the_others) {
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     CHECK(mem::heap_commit(0, kGr));
-    word_at(mem::kHeapBase)[0] = 0x77u;
+    word_at(mem::layout().heap_base)[0] = 0x77u;
     const uint64_t a1 = mem::heap_alias(0, kGr, 0, mem::Prot::RW);
     const uint64_t a2 = mem::heap_alias(0, kGr, 0, mem::Prot::RW);
     CHECK(a1 != 0 && a2 != 0 && a1 != a2);
@@ -318,7 +318,7 @@ NXTEST(unmapping_one_alias_keeps_the_others) {
     CHECK(mem::heap_alias_unmap(a1));
     CHECK(!touch(a1, false));              // the unmapped view faults
     CHECK_EQ(word_at(a2)[0], 0x77u);        // the other alias is still valid
-    CHECK(touch(mem::kHeapBase, true));    // and so is the primary view
+    CHECK(touch(mem::layout().heap_base, true));    // and so is the primary view
     CHECK(!mem::heap_alias_unmap(a1));     // already gone
     CHECK_EQ(mem::heap_alias_count(), 1u);
     CHECK(mem::heap_alias_unmap(a2));
@@ -332,12 +332,12 @@ NXTEST(heap_offset_of_primary_alias_and_unrelated) {
     const uint64_t a = mem::heap_alias(kGr, kGr, 0, mem::Prot::RW);
     CHECK(a != 0);
     uint64_t off = 0xFFFFFFFFull;
-    CHECK(mem::heap_offset_of(mem::kHeapBase + 100, &off));
+    CHECK(mem::heap_offset_of(mem::layout().heap_base + 100, &off));
     CHECK_EQ(off, 100ull);
     CHECK(mem::heap_offset_of(a + 8, &off));
     CHECK_EQ(off, kGr + 8);
     CHECK(!mem::heap_offset_of(a + kGr, &off));                 // one past the alias
-    CHECK(!mem::heap_offset_of(mem::kHeapBase + kHeapSmall, &off));  // past the section
+    CHECK(!mem::heap_offset_of(mem::layout().heap_base + kHeapSmall, &off));  // past the section
     CHECK(!mem::heap_offset_of(mem::kMainBase, &off));
     CHECK(mem::heap_alias_unmap(a));
     mem::shutdown();
@@ -471,16 +471,16 @@ NXTEST(heap_is_mapped_tracks_commit_state) {
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     CHECK(mem::heap_commit(0, 4ull << 20));
-    CHECK(mem::is_mapped(mem::kHeapBase, 4ull << 20));          // the whole committed part
-    CHECK(mem::is_mapped(mem::kHeapBase + (1ull << 20), 64ull << 10));
-    CHECK(mem::is_mapped(mem::kHeapBase + 100, 8));              // unaligned start inside a committed page
-    CHECK(!mem::is_mapped(mem::kHeapBase + (4ull << 20) - kPg, 2 * kPg));  // last committed page plus one never committed
-    CHECK(!mem::is_mapped(mem::kHeapBase + (4ull << 20), kPg));  // first never-committed page
-    CHECK(!mem::is_mapped(mem::kHeapBase + (8ull << 20), kPg));  // far inside the section, never committed
-    CHECK(!mem::is_mapped(mem::kHeapBase, kHeapSmall));          // the range runs past the committed part
+    CHECK(mem::is_mapped(mem::layout().heap_base, 4ull << 20));          // the whole committed part
+    CHECK(mem::is_mapped(mem::layout().heap_base + (1ull << 20), 64ull << 10));
+    CHECK(mem::is_mapped(mem::layout().heap_base + 100, 8));              // unaligned start inside a committed page
+    CHECK(!mem::is_mapped(mem::layout().heap_base + (4ull << 20) - kPg, 2 * kPg));  // last committed page plus one never committed
+    CHECK(!mem::is_mapped(mem::layout().heap_base + (4ull << 20), kPg));  // first never-committed page
+    CHECK(!mem::is_mapped(mem::layout().heap_base + (8ull << 20), kPg));  // far inside the section, never committed
+    CHECK(!mem::is_mapped(mem::layout().heap_base, kHeapSmall));          // the range runs past the committed part
     CHECK(mem::heap_decommit(0, kPg));
-    CHECK(!mem::is_mapped(mem::kHeapBase, kPg));                 // decommitted page
-    CHECK(mem::is_mapped(mem::kHeapBase + kPg, kPg));            // its neighbour still committed
+    CHECK(!mem::is_mapped(mem::layout().heap_base, kPg));                 // decommitted page
+    CHECK(mem::is_mapped(mem::layout().heap_base + kPg, kPg));            // its neighbour still committed
     mem::shutdown();
 }
 
@@ -489,7 +489,7 @@ NXTEST(heap_protect_none_and_back_keeps_neighbours) {
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     CHECK(mem::heap_commit(0, 4ull << 20));
-    const uint64_t r = mem::kHeapBase + (1ull << 20);
+    const uint64_t r = mem::layout().heap_base + (1ull << 20);
     CHECK(mem::protect(r, 64ull << 10, mem::Prot::None));
     CHECK(!mem::is_mapped(r, 64ull << 10));
     CHECK(!touch(r, false));                                     // the host agrees: reads fault
@@ -500,11 +500,11 @@ NXTEST(heap_protect_none_and_back_keeps_neighbours) {
     CHECK(mem::is_mapped(r, 64ull << 10));
     CHECK(touch(r, true));                                       // writable again
     // A range that includes never-committed pages is refused and changes nothing.
-    CHECK(!mem::protect(mem::kHeapBase + (3ull << 20), 2ull << 20, mem::Prot::None));
-    CHECK(mem::is_mapped(mem::kHeapBase + (3ull << 20), 1ull << 20));
-    CHECK(touch(mem::kHeapBase + (3ull << 20), true));
-    CHECK(!mem::protect(mem::kHeapBase + (4ull << 20), kPg, mem::Prot::RW));  // wholly uncommitted
-    CHECK(!mem::is_mapped(mem::kHeapBase + (4ull << 20), kPg));
+    CHECK(!mem::protect(mem::layout().heap_base + (3ull << 20), 2ull << 20, mem::Prot::None));
+    CHECK(mem::is_mapped(mem::layout().heap_base + (3ull << 20), 1ull << 20));
+    CHECK(touch(mem::layout().heap_base + (3ull << 20), true));
+    CHECK(!mem::protect(mem::layout().heap_base + (4ull << 20), kPg, mem::Prot::RW));  // wholly uncommitted
+    CHECK(!mem::is_mapped(mem::layout().heap_base + (4ull << 20), kPg));
     mem::shutdown();
 }
 
@@ -513,12 +513,12 @@ NXTEST(heap_decommit_then_protect_restores_access) {
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     CHECK(mem::heap_commit(0, 4ull << 20));
-    const uint64_t r = mem::kHeapBase + (1ull << 20);
+    const uint64_t r = mem::layout().heap_base + (1ull << 20);
     CHECK(mem::heap_decommit(1ull << 20, 128ull << 10));
     CHECK_EQ(mem::heap_committed(), (4ull << 20) - (128ull << 10));
     CHECK(!mem::is_mapped(r, 128ull << 10));
     CHECK(!mem::is_mapped(r, kPg));
-    CHECK(mem::is_mapped(mem::kHeapBase, 1ull << 20));           // neighbour below stays mapped
+    CHECK(mem::is_mapped(mem::layout().heap_base, 1ull << 20));           // neighbour below stays mapped
     CHECK(mem::protect(r, 128ull << 10, mem::Prot::RW));         // host pages are still committed, so this succeeds
     CHECK(mem::is_mapped(r, 128ull << 10));
     CHECK(touch(r, true));
@@ -532,10 +532,10 @@ NXTEST(heap_is_mapped_agrees_with_virtualquery_on_random_ranges) {
     CHECK(mem::heap_create(kHeapSmall));
     CHECK(mem::heap_commit(0, 4ull << 20));
     // Holes in the table: a protected run, a decommitted run, and a decommitted run made accessible again.
-    CHECK(mem::protect(mem::kHeapBase + (512ull << 10), 256ull << 10, mem::Prot::None));
+    CHECK(mem::protect(mem::layout().heap_base + (512ull << 10), 256ull << 10, mem::Prot::None));
     CHECK(mem::heap_decommit(2ull << 20, 512ull << 10));
-    CHECK(mem::protect(mem::kHeapBase + (2ull << 20) + (128ull << 10), 128ull << 10, mem::Prot::RW));
-    const uint64_t lo = mem::kHeapBase - 64 * kPg;               // 64 pages before the section
+    CHECK(mem::protect(mem::layout().heap_base + (2ull << 20) + (128ull << 10), 128ull << 10, mem::Prot::RW));
+    const uint64_t lo = mem::layout().heap_base - 64 * kPg;               // 64 pages before the section
     const uint64_t span = kHeapSmall + 128 * kPg;                // through 64 pages after the section
     const uint64_t hot_span = (6ull << 20) + 128 * kPg;          // the committed part and a little beyond it
     std::mt19937_64 rng(0x5EED0003ull);
@@ -561,7 +561,7 @@ NXTEST(heap_protect_cycle_is_fast_with_full_heap) {
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     CHECK(mem::heap_commit(0, kHeapSmall));                      // the whole 256 MiB section committed
-    const uint64_t src = mem::kHeapBase + (1ull << 20);
+    const uint64_t src = mem::layout().heap_base + (1ull << 20);
     const auto t0 = std::chrono::steady_clock::now();
     for (uint32_t i = 0; i < 50; i++) {
         CHECK(mem::protect(src, 1ull << 20, mem::Prot::None));

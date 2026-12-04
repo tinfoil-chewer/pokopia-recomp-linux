@@ -66,7 +66,7 @@ NXTEST(boosts_a_lowest_band_thread_that_other_programs_starve) {
     k::ThreadParams p;
     p.entry = 0x7100010000ull;
     nxrt::fn_register(p.entry, spinning_guest);
-    p.stack_top = 0x7C00100000ull;
+    p.stack_top = nxrt::mem::layout().stack_base + 0x100000;
     p.prio = 59;                                   // nn::os 31: the lowest band
     p.core = 0;
     p.name = "starved";

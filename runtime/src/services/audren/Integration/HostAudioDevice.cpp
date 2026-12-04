@@ -20,8 +20,22 @@ std::mutex gSinkMutex;
 std::shared_ptr<::nxrt::audio::AudioSink> gOpenSink;
 uint32_t gOpenRate = 0;
 uint32_t gOpenChannels = 0;
+uint64_t gOpenEpoch = 0;
 
 }  // namespace
+
+bool PrepareHostAudioOutput(uint32_t sampleRate, uint32_t channelCount) {
+    std::lock_guard<std::mutex> guard(gSinkMutex);
+    auto sink = ::nxrt::audio::sink();
+    if (sink == gOpenSink && sampleRate == gOpenRate && channelCount == gOpenChannels &&
+        sink->generation() == gOpenEpoch && sink->available()) return true;
+    if (!sink->open(sampleRate, channelCount)) return false;
+    gOpenSink = std::move(sink);
+    gOpenRate = sampleRate;
+    gOpenChannels = channelCount;
+    gOpenEpoch = gOpenSink->generation();
+    return true;
+}
 
 HostAudioDevice::HostAudioDevice(uint32_t sampleRate, uint32_t channelCount) : _sampleRate(sampleRate), _channelCount(channelCount) {
     NXAUDREN_ASSERT(channelCount == 2 || channelCount == 6);
@@ -38,6 +52,7 @@ uint32_t HostAudioDevice::GetChannelCount() { return _channelCount; }
 void HostAudioDevice::AppendBuffer(Span<const int16_t> data, uint32_t channelCount) {
     NXAUDREN_ASSERT(channelCount > 0);
 
+    if (!::nxrt::audio::host_active()) return;
     const size_t frames = data.Length / channelCount;
 
     if (frames == 0) {
@@ -62,11 +77,13 @@ void HostAudioDevice::AppendBuffer(Span<const int16_t> data, uint32_t channelCou
 
     std::shared_ptr<::nxrt::audio::AudioSink> sink = ::nxrt::audio::sink();
 
-    if (sink != gOpenSink || _sampleRate != gOpenRate || _channelCount != gOpenChannels) {
+    if (sink != gOpenSink || _sampleRate != gOpenRate || _channelCount != gOpenChannels || sink->generation() != gOpenEpoch) {
         // A new sink object was installed with set_sink (it closes the previous one), or the stream format changed: (re)open.
+#ifdef _WIN32
         if (gOpenSink != nullptr && sink == gOpenSink) {
             gOpenSink->close();
         }
+#endif
 
         if (!sink->open(_sampleRate, _channelCount)) {
             NXLOG_W("AudioRenderer", "host audio sink %s failed to open (%u Hz, %u channels)", sink->name(), _sampleRate, _channelCount);
@@ -77,6 +94,7 @@ void HostAudioDevice::AppendBuffer(Span<const int16_t> data, uint32_t channelCou
         gOpenSink = sink;
         gOpenRate = _sampleRate;
         gOpenChannels = _channelCount;
+        gOpenEpoch = sink->generation();
     }
 
     sink->write(out.data(), static_cast<uint32_t>(frames));

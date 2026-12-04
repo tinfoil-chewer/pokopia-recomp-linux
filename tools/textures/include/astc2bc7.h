@@ -4,6 +4,10 @@
  * BC7 with bc7e (Apache-2.0, Binomial LLC, compiled with ISPC). Both stages are multithreaded. Block-compressed (BCn)
  * input is passed through byte for byte. sRGB is handled by decoding in the sRGB profile (RGB stays sRGB-encoded,
  * alpha stays linear), encoding BC7 on those 8-bit values and tagging the output BC7_UNORM_SRGB.
+ *
+ * The experimental Android provider statically links a complete portable ASTC decoder instead. It implements
+ * initialization, size queries, ASTC -> RGBA8 and BCn passthrough. BC7 encoding / ASTC -> BC7 return
+ * A2B_ERR_UNSUPPORTED without writing output; the runtime selects decoded Vulkan images rather than a BC7 cache.
  */
 #ifndef ASTC2BC7_H
 #define ASTC2BC7_H
@@ -53,7 +57,7 @@ typedef struct a2b_options {
 
 typedef struct a2b_stats {
     double decode_seconds, encode_seconds;
-    const char* astc_isa;  /* "avx2", "sse4.1" or "sse2" */
+    const char* astc_isa;  /* "avx2", "sse4.1", "sse2", or Android's "portable" */
 } a2b_stats;
 
 #define A2B_DEFAULT_QUALITY 5

@@ -42,6 +42,7 @@
 #include "nvn_texprep.h"
 #include "nvn_texup.h"
 #include "nvn_texture_layout.h"
+#include "nvn_texture_memory.h"
 #include "tegra_tiling.h"
 #include "astc2bc7.h"
 
@@ -52,6 +53,7 @@ static std::mutex g_live_mu;
 static std::set<struct TexGpu*> g_live_set;
 
 struct TexGpu {
+    uint64_t decoded_source_bytes = 0, decoded_output_bytes = 0;
     bool promoted = false;                              // HDR scene pipeline: an 8-bit sRGB render target kept as RGBA16F (src/gfx/extras/hdr_nvn.h)
     gfx::Image img;                                     // the image; created without a view (views are cached below)
     const FormatInfo* fmt = nullptr;
@@ -211,6 +213,12 @@ bool format_view_ok(const TexGpu& g, VkFormat fmt) {
 
 // A promoted image answers the 8-bit RGBA formats the game asks for (its sRGB and UNORM views) with its own format: the values are linear floats.
 VkFormat promoted_view_format(const TexGpu& g, VkFormat f) {
+#ifdef NXRT_PORTABLE_TEXTURE_CODEC
+    if (g.transcoded && g.fmt && g.fmt->bc && (f == g.fmt->vk || srgb_partner(f) == g.fmt->vk)) {
+        const VkFormat partner = srgb_partner(g.format);
+        return partner != VK_FORMAT_UNDEFINED && is_srgb(f) != is_srgb(g.format) ? partner : g.format;
+    }
+#endif
     if (g.promoted && (f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_R8G8B8A8_UNORM)) return g.format;
     // An image made in its format's fallback because the GPU lacks the format (AMD has no D24_UNORM_S8_UINT: the image is
     // D32_SFLOAT_S8_UINT) answers views that name the format it stands in for with its own: depth reads as the same 0..1 values.
@@ -401,8 +409,15 @@ bool sparse_flush_binds(TexGpu& g) {
 bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* why) {
     const gfx::DeviceFeatures& ft = device().features();
     const bool to_bc7 = g->fmt->astc && !ft.astc_ldr;
+#ifdef NXRT_PORTABLE_TEXTURE_CODEC
+    if (to_bc7 || (g->fmt->bc && !ft.bc)) {
+        *why = "portable decoded textures do not support sparse residency";
+        return false;
+    }
+#endif
     const VkFormat fmt = to_bc7 ? (g->fmt->srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK) : g->fmt->vk;
     if (fmt == VK_FORMAT_UNDEFINED) { *why = "no Vulkan format"; return false; }
+    if (!device().format_enum_enabled(fmt)) { *why = "format extension/feature is not enabled"; return false; }
     auto sp = std::make_unique<SparseState>();
     sp->L = compute_texture_layout(t->b);
     if (!sp->L.valid || !sp->L.block_linear || sp->L.layout.levels.size() < s.levels) { *why = "no block-linear layout"; return false; }
@@ -514,19 +529,17 @@ bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* w
 // depth attachment (D), and as a uniform texel buffer (U). A GPU difference (AMD vs NVIDIA) in a format the game uses is a candidate for a
 // picture that is right on one and wrong on the other. ASTC is left out (BC7 stand-ins where the GPU has no ASTC).
 void report_format_support() {
-    const VkPhysicalDevice pd = device().physical();
     int listed = 0;
     for (int i = 0; i < format_count(); ++i) {
         const FormatInfo* f = format_at(i);
         if (!f || f->astc || f->vk == VK_FORMAT_UNDEFINED) continue;
-        VkFormatProperties fp = {};
         VkFormat v = f->vk;
-        vkGetPhysicalDeviceFormatProperties(pd, v, &fp);
+        auto fp = device().format_properties(v);
         const VkFormatFeatureFlags want_img = f->aspect == kAspectColor ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT : VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
         bool fell_back = false;
         if (!(fp.optimalTilingFeatures & want_img) && f->vk_fallback != VK_FORMAT_UNDEFINED) {
             v = f->vk_fallback;
-            vkGetPhysicalDeviceFormatProperties(pd, v, &fp);
+            fp = device().format_properties(v);
             fell_back = true;
         }
         const VkFormatFeatureFlags o = fp.optimalTilingFeatures;
@@ -592,14 +605,22 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
 
     const gfx::DeviceFeatures& ft = device().features();
     const bool to_bc7 = g->fmt->astc && !ft.astc_ldr;
+#ifndef NXRT_PORTABLE_TEXTURE_CODEC
     if (to_bc7 && !ft.bc) return fail("ASTC is stored as BC7 and the GPU has no BC compression");
+#endif
     const VkFormat bc7_format = g->fmt->srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
     // A disk cache entry that is not BC7 (RGBA8 for a texture BC7 cannot reproduce, BC5 for a two-channel normal map) makes the image in the
     // entry's format; prepare_texture is then told the image's format and delivers the entry's data (docs/S4f.md).
     VkFormat entry = VK_FORMAT_UNDEFINED;
-    if (to_bc7 && !texprep::peek_entry_format(t, entry)) entry = cache_entry_format(*t);   // the background job already found the cache entry
-    const VkFormat want = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? entry : bc7_format) : g->fmt->vk;
-    const VkFormat alt = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? bc7_format : VK_FORMAT_UNDEFINED) : g->fmt->vk_fallback;
+    if (to_bc7 && kTextureBc7Encoder && !texprep::peek_entry_format(t, entry)) entry = cache_entry_format(*t);
+    VkFormat want = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? entry : bc7_format) : g->fmt->vk;
+    VkFormat alt = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? bc7_format : VK_FORMAT_UNDEFINED) : g->fmt->vk_fallback;
+#ifdef NXRT_PORTABLE_TEXTURE_CODEC
+    // Keep hardware support honest: try the original format using the real image query first.
+    // Decoded images never consume the desktop BC7 disk cache or encoder.
+    want = g->fmt->vk;
+    if (g->fmt->astc || g->fmt->bc) alt = portable_texture_format(want);
+#endif
 
     std::string why = std::string("no Vulkan format for NVN format ") + g->fmt->name;
     VkFormat chosen = VK_FORMAT_UNDEFINED;
@@ -607,6 +628,16 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     static const bool no_d24 = config_get_bool("nvn", "test_no_d24", false);
     for (VkFormat c : {want, alt}) {
         if (c == VK_FORMAT_UNDEFINED) continue;
+#ifdef NXRT_PORTABLE_TEXTURE_CODEC
+        if (c == alt && (g->fmt->astc || g->fmt->bc)) {
+            const auto properties = device().format_properties(c);
+            constexpr auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            if ((properties.optimalTilingFeatures & required) != required) {
+                why = "portable decoded texture format cannot be sampled with linear filtering";
+                continue;
+            }
+        }
+#endif
         if (no_d24 && (c == VK_FORMAT_D24_UNORM_S8_UINT || c == VK_FORMAT_X8_D24_UNORM_PACK32)) {
             if (first_time("test_no_d24")) NXLOG_I(kTag, "texture %u: %s made in its fallback format ([nvn] test_no_d24)", t->id, g->fmt->name);
             continue;
@@ -632,7 +663,11 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     }
 
     g->format = chosen;
+#ifdef NXRT_PORTABLE_TEXTURE_CODEC
+    g->transcoded = (g->fmt->astc || g->fmt->bc) && chosen != g->fmt->vk;
+#else
     g->transcoded = to_bc7;
+#endif
     if (to_bc7 && (chosen == VK_FORMAT_R8G8B8A8_UNORM || chosen == VK_FORMAT_R8G8B8A8_SRGB) && astc_quality() == AstcQuality::Uncompressed) note_uncompressed_image(*t);
     g->mutable_fmt = srgb_partner(chosen) != VK_FORMAT_UNDEFINED || bit_alias_class(chosen);
     g->aspect = aspect_bits(g->fmt);
@@ -647,6 +682,9 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     add(VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     add(VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     if (!g->depth && !is_block_format(chosen)) add(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && config_get_bool("nvn", "ordered_color", false) &&
+        device().features().raster_order_color_attachment_access && device().features().dynamic_rendering_local_read)
+        add(VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
     if (g->depth) add(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
     // The console reads and writes any colour texture through an image handle; the builder's IMAGE flag is a hint the game does not always
     // set (the froxel volume of the fog is written by a vertex shader without it). Every uncompressed colour image therefore keeps the
@@ -688,6 +726,28 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     if (device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2) != VK_SUCCESS)
         return fail("create_image: " + why2);
     g_live_images.fetch_add(1);
+    if ((g->fmt->astc || g->fmt->bc) && !is_block_format(chosen)) {
+        uint32_t output_texel_bytes = 0;
+        switch (chosen) {
+            case VK_FORMAT_R8G8B8A8_UNORM:
+            case VK_FORMAT_R8G8B8A8_SRGB: output_texel_bytes = 4; break;
+            case VK_FORMAT_R16G16B16A16_SFLOAT: output_texel_bytes = 8; break;
+            case VK_FORMAT_R32G32B32A32_SFLOAT: output_texel_bytes = 16; break;
+            default: break;
+        }
+        const auto source = texture_memory::logical_bytes(s.base.width, s.base.height, s.base.depth,
+            s.levels, s.layers, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
+        const auto output = texture_memory::logical_bytes(is.base.width, is.base.height, is.base.depth,
+            is.levels, is.layers, 1, 1, output_texel_bytes);
+        if (source && output) {
+            g->decoded_source_bytes = *source;
+            g->decoded_output_bytes = *output;
+            texture_memory::image_add(*source, *output);
+        } else {
+            std::lock_guard lock(texture_memory::mutex);
+            texture_memory::totals.available = false;
+        }
+    }
     counters().textures_created.fetch_add(1);
     return g;
 }
@@ -1012,6 +1072,10 @@ void fill_zero(Frame& f, TexGpu& g) {
 // The view with these fields, created once and cached on the image.
 VkImageView view_for(TexGpu& g, VkImageViewType type, uint32_t base_level, uint32_t level_count, uint32_t base_layer, uint32_t layer_count,
                      VkFormat fmt, VkImageAspectFlags aspect, const VkComponentMapping& swz) {
+    if (!device().format_enum_enabled(fmt)) {
+        note_unsupported("image view format requires an enabled native format extension");
+        return VK_NULL_HANDLE;
+    }
     const std::array<uint32_t, 12> key = {static_cast<uint32_t>(type), base_level, level_count, base_layer, layer_count,
                                           static_cast<uint32_t>(fmt), static_cast<uint32_t>(aspect), static_cast<uint32_t>(swz.r),
                                           static_cast<uint32_t>(swz.g), static_cast<uint32_t>(swz.b), static_cast<uint32_t>(swz.a), 0u};
@@ -1026,13 +1090,14 @@ VkImageView view_for(TexGpu& g, VkImageViewType type, uint32_t base_level, uint3
     // A view takes the usages of its image; a format of the view that cannot do one of them (an sRGB view cannot be stored to) restricts it.
     VkImageViewUsageCreateInfo uc = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     {
-        constexpr VkImageUsageFlags kViewUsages = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        VkFormatProperties fp = {};
-        vkGetPhysicalDeviceFormatProperties(device().physical(), fmt, &fp);
+        constexpr VkImageUsageFlags kViewUsages = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        const auto fp = device().format_properties(fmt);
         VkImageUsageFlags u = g.usage & kViewUsages;
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) u &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) u &= ~VK_IMAGE_USAGE_STORAGE_BIT;
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) u &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) u &= ~VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         if (u != (g.usage & kViewUsages) && !(aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
             uc.usage = u;
             vi.pNext = &uc;
@@ -1272,7 +1337,7 @@ mem::ww::Region* tex_ww() {
     if (!g_tex_ww_tried) {
         g_tex_ww_tried = true;
         if (nxrt::config_get_bool("nvn", "tex_write_watch", true) && mem::heap_exists())
-            g_tex_ww = mem::ww::region_create(mem::kHeapBase, mem::heap_reserved());
+            g_tex_ww = mem::ww::region_create(mem::layout().heap_base, mem::heap_reserved());
     }
     return g_tex_ww;
 }
@@ -1464,8 +1529,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
     static int logged = 0;
     if (logged++ < 60)
         NXLOG_I(kTag, "texture %u: %s %dx%d now rendered at %ux%u (%s)", t->id, g->fmt ? g->fmt->name : "?", t->b.width, t->b.height, s.base.width, s.base.height, why);
-    VkFormatProperties fp = {};
-    vkGetPhysicalDeviceFormatProperties(device().physical(), g->format, &fp);
+    const auto fp = device().format_properties(g->format);
     const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     const bool can_blit = g->layout != VK_IMAGE_LAYOUT_UNDEFINED && s.samples <= 1 && (fp.optimalTilingFeatures & need) == need &&
                           (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && (g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
@@ -1787,9 +1851,15 @@ void tex_ensure_current(Texture* t, Frame& f) {
     TexCaps caps;
     caps.bc = ft.bc;
     caps.astc = ft.astc_ldr;
-    caps.bc7_transcode = true;
-    caps.upgrade = true;
+    caps.bc7_transcode = kTextureBc7Encoder;
+    caps.upgrade = kTextureBc7Encoder;
     caps.image_format = g->format;
+#ifdef NXRT_PORTABLE_TEXTURE_CODEC
+    if (g->transcoded) {
+        if (g->fmt->astc) caps.astc = false;
+        if (g->fmt->bc) caps.bc = false;
+    }
+#endif
     PreparedTexture prep;
     bool ok = false;
     bool from_job = false;
@@ -1965,22 +2035,30 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     return view_for(*g, req.type, bl, nl, bly, nly, fmt, asp, req.swizzle);
 }
 
-VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint32_t layer_count, VkFormat view_format) {
+VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint32_t layer_count, VkFormat view_format, bool raw_format) {
     TexGpu* g = tex_or_null(t);
     if (!g) return VK_NULL_HANDLE;
     if (level >= g->levels) return bad_view(*t, "attachment level out of range");
     const uint32_t total_layers = g->type == VK_IMAGE_TYPE_3D ? g->base.depth : g->layers;
     const uint32_t n = layer_count > 1 ? layer_count : 1;
     if (layer >= total_layers || layer + n > total_layers) return bad_view(*t, "attachment layers out of range");
-    const VkFormat fmt = attachment_format_of(*g, promoted_view_format(*g, view_format));
+    const VkFormat requested = promoted_view_format(*g, view_format);
+    const VkFormat fmt = raw_format ? (requested == VK_FORMAT_UNDEFINED ? g->format : requested) : attachment_format_of(*g, requested);
     if (!format_view_ok(*g, fmt)) return bad_view(*t, "attachment format is not compatible with the image");
     const VkImageViewType type = n > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     return view_for(*g, type, level, 1, layer, n, fmt, g->aspect, kIdentity);
 }
 
-VkFormat tex_attachment_format(Texture* t, VkFormat view_format) {
+VkFormat tex_attachment_format(Texture* t, VkFormat view_format, bool raw_format) {
     TexGpu* g = tex_or_null(t);
-    return g ? attachment_format_of(*g, promoted_view_format(*g, view_format)) : VK_FORMAT_UNDEFINED;
+    if (!g) return VK_FORMAT_UNDEFINED;
+    const VkFormat requested = promoted_view_format(*g, view_format);
+    return raw_format ? (requested == VK_FORMAT_UNDEFINED ? g->format : requested) : attachment_format_of(*g, requested);
+}
+
+bool tex_has_input_attachment(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    return g && (g->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0;
 }
 
 bool tex_has_storage(Texture* t) {
@@ -2111,6 +2189,8 @@ void tex_destroy(TexGpu* g) {
     for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
     g->views.clear();
     if (g->img) g_live_images.fetch_sub(1);
+    if (g->decoded_output_bytes)
+        texture_memory::image_remove(g->decoded_source_bytes, g->decoded_output_bytes);
     device().destroy_image(g->img);
     if (g->sparse) {
         for (VkDeviceMemory m : g->sparse->chunks) vkFreeMemory(vkdev(), m, nullptr);
@@ -2126,6 +2206,7 @@ TexStats tex_stats() {
     s.upload_bytes = counters().texture_upload_bytes.load();
     s.transcodes = counters().bc7_transcodes.load();
     s.failed = counters().textures_failed.load();
+    s.decoded_memory = texture_memory::snapshot();
     return s;
 }
 
@@ -2334,7 +2415,7 @@ void trace_dump_prepared(Texture* t, const std::string& dir) {
     TexCaps caps;
     caps.bc = device().features().bc;
     caps.astc = device().features().astc_ldr;
-    caps.bc7_transcode = true;
+    caps.bc7_transcode = kTextureBc7Encoder;
     PreparedTexture prep;
     const bool ok = prepare_texture(*t, caps, prep);
     std::error_code ec;
@@ -2406,7 +2487,7 @@ bool dump_texture(Texture* t, const std::string& path, std::string* stats) {
     const uint64_t size = static_cast<uint64_t>(e.width) * e.height * bpp;
     finish();
     gfx::Buffer rb;
-    run_frame_sync([&](Frame& fr) {
+    const uint64_t serial = run_frame_sync([&](Frame& fr) {
         if (device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &rb, "nvn texture dump") != VK_SUCCESS) return;
         const VkImageLayout prev = g->layout;
         move_layout(fr, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -2416,7 +2497,10 @@ bool dump_texture(Texture* t, const std::string& path, std::string* stats) {
         vkCmdCopyImageToBuffer(fr.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &r);
         move_layout(fr, *g, prev);
     });
-    if (!rb) return false;
+    if (!serial || !rb) {
+        if (rb) defer_destroy([rb]() mutable { device().destroy_buffer(rb); });
+        return false;
+    }
     device().invalidate_buffer(rb);
     const bool ok = convert_png_impl(static_cast<const uint8_t*>(rb.mapped), f, e, bpp, aspect, path, stats);
     device().destroy_buffer(rb);
@@ -2452,7 +2536,7 @@ bool download_texture(Texture* t) {
 
     finish();   // earlier submissions must be done before the copy reads the image
     gfx::Buffer rb;
-    run_frame_sync([&](Frame& f) {
+    const uint64_t serial = run_frame_sync([&](Frame& f) {
         if (device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &rb, "nvn texture readback") != VK_SUCCESS)
             return;
         const VkImageLayout prev = g->layout;
@@ -2470,7 +2554,10 @@ bool download_texture(Texture* t) {
                                regions.data());
         move_layout(f, *g, prev);
     });
-    if (!rb) return false;
+    if (!serial || !rb) {
+        if (rb) defer_destroy([rb]() mutable { device().destroy_buffer(rb); });
+        return false;
+    }
     device().invalidate_buffer(rb);
     std::vector<uint8_t> lin(static_cast<size_t>(size));
     std::memcpy(lin.data(), rb.mapped, static_cast<size_t>(size));
@@ -2502,8 +2589,7 @@ bool buffer_format_ok(VkFormat f, bool storage) {
     std::lock_guard<std::mutex> lk(mu);
     auto it = cache.find(f);
     if (it == cache.end()) {
-        VkFormatProperties p = {};
-        vkGetPhysicalDeviceFormatProperties(device().physical(), f, &p);
+        const auto p = device().format_properties(f);
         it = cache.emplace(f, p.bufferFeatures).first;
     }
     return (it->second & (storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)) != 0;
@@ -2511,6 +2597,10 @@ bool buffer_format_ok(VkFormat f, bool storage) {
 }  // namespace
 
 VkBufferView make_buffer_view(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range, VkFormat format) {
+    if (!device().format_enum_enabled(format)) {
+        note_unsupported("buffer view format requires an enabled native format extension");
+        return VK_NULL_HANDLE;
+    }
     std::lock_guard<std::mutex> lk(g_bufview_mu);
     const BufViewKey key{buffer, offset, range, format};
     if (auto it = g_bufviews.find(key); it != g_bufviews.end()) return it->second;
@@ -2594,3 +2684,9 @@ void buffer_views_forget(VkBuffer buffer) {
 
 }  // namespace gpu
 }  // namespace nxrt::nvn::be
+
+namespace nxrt::gfx {
+DecodedTextureMemory decoded_texture_memory_stats() {
+    return nvn::be::texture_memory::snapshot();
+}
+} // namespace nxrt::gfx

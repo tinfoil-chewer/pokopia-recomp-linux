@@ -20,6 +20,10 @@ namespace nxrt::audio {
 namespace {
 std::mutex g_mu;
 std::shared_ptr<AudioSink> g_sink;
+std::atomic<bool> g_active{true};
+std::mutex g_lifecycle_mu;
+std::mutex g_output_mu;
+const void* g_output_owner = nullptr;
 
 std::atomic<float> g_volume{1.0f};
 std::atomic<bool> g_muted{false};
@@ -65,6 +69,8 @@ GaugeHook gauge_queued_frames_low("audio.queued_frames_low", [] { return static_
 void NullSink::close() { NXLOG_I("audio", "%s", format_stats(name(), stats()).c_str()); }
 
 void set_sink(std::shared_ptr<AudioSink> s) {
+    std::lock_guard<std::mutex> life(g_lifecycle_mu);
+    if (s) s->set_active(g_active.load());
     std::shared_ptr<AudioSink> old;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -81,8 +87,19 @@ std::shared_ptr<AudioSink> sink() {
         const std::string want = config_get_str("audio", "sink", "auto");
         if (want == "paced") {
             chosen = make_paced_sink(config_get_double("audio", "paced_ppm", 0.0));
-        } else if (want == "xaudio2" || want == "auto") {
+        }
+#if defined(__ANDROID__) || defined(NXRT_AAUDIO_TEST_BACKEND)
+        else if (want == "aaudio" || want == "auto") {
+            chosen = make_aaudio_sink();
+        } else if (want != "null") {
+            NXLOG_E("audio", "unsupported Android sink '%s'; AAudio will report open failures", want.c_str());
+            chosen = make_aaudio_sink();
+        }
+#else
+        else if (want == "xaudio2" || want == "auto") {
+#ifdef _WIN32
             chosen = make_xaudio2_sink();
+#endif
             if (!chosen) {
                 NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
             } else if (!chosen->open(48000, 2)) {   // the real open comes with the first frames; this only finds out whether a device is there
@@ -94,9 +111,11 @@ std::shared_ptr<AudioSink> sink() {
         } else if (want != "null") {
             NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, paced, null): using the null sink", want.c_str());
         }
+#endif
         if (!chosen) chosen = std::make_shared<NullSink>();
         const std::string wav = config_get_str("audio", "wav_dump", "");
         if (!wav.empty()) chosen = make_wav_tee(chosen, wav);
+        chosen->set_active(g_active.load());
         g_sink = chosen;
         NXLOG_I("audio", "host audio sink: %s", g_sink->name());
     }
@@ -104,6 +123,44 @@ std::shared_ptr<AudioSink> sink() {
     lk.unlock();
     start_periodic_stats();
     return out;
+}
+
+void set_host_active(bool active) {
+    std::lock_guard<std::mutex> life(g_lifecycle_mu);
+    g_active.store(active, std::memory_order_release);
+    std::shared_ptr<AudioSink> current;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        current = g_sink;
+    }
+    if (current) current->set_active(active);
+}
+
+bool host_active() { return g_active.load(std::memory_order_acquire); }
+
+bool claim_output(const void* owner) {
+    std::lock_guard lock(g_output_mu);
+    if (!owner || (g_output_owner && g_output_owner != owner)) return false;
+    g_output_owner = owner;
+    return true;
+}
+
+void release_output(const void* owner) {
+    std::lock_guard lock(g_output_mu);
+    if (owner && g_output_owner == owner) {
+        std::shared_ptr<AudioSink> current;
+        {
+            std::lock_guard sink_lock(g_mu);
+            current = g_sink;
+        }
+        if (current) current->close();
+        g_output_owner = nullptr;
+    }
+}
+
+void shutdown() {
+    set_host_active(false);
+    set_sink(nullptr);
 }
 
 void set_master_volume(float volume) {
@@ -122,13 +179,17 @@ bool muted() { return g_muted.load(); }
 float effective_volume() { return g_muted.load() ? 0.0f : master_volume(); }
 
 std::string format_stats(const char* sink_name, const SinkStats& s) {
-    char buf[256];
+    char buf[512];
     std::snprintf(buf, sizeof buf,
-                  "sink %s: written %llu, accepted %llu, dropped %llu, underruns %llu, queued peak %u buffers, queue %u..%u frames",
+                  "sink %s: written %llu, accepted %llu, dropped %llu, underruns %llu, queued peak %u buffers, queue %u..%u frames, "
+                  "%u Hz/%u channels, device xruns %u, device read %llu, latency %llu ns, timestamp %lld/%lld ns, disconnects %u",
                   sink_name ? sink_name : "?", static_cast<unsigned long long>(s.frames_written),
                   static_cast<unsigned long long>(s.frames_accepted), static_cast<unsigned long long>(s.frames_dropped),
                   static_cast<unsigned long long>(s.underruns), static_cast<unsigned>(s.queued_peak),
-                  static_cast<unsigned>(s.queued_low_frames), static_cast<unsigned>(s.queued_peak_frames));
+                  static_cast<unsigned>(s.queued_low_frames), static_cast<unsigned>(s.queued_peak_frames),
+                  s.sample_rate, s.channels, s.device_xruns, static_cast<unsigned long long>(s.device_frames_read),
+                  static_cast<unsigned long long>(s.latency_ns), static_cast<long long>(s.timestamp_frame),
+                  static_cast<long long>(s.timestamp_ns), s.disconnects);
     return buf;
 }
 

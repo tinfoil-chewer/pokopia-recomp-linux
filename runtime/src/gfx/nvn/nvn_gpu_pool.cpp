@@ -98,7 +98,7 @@ struct ShadowChunk {
     std::vector<uint64_t> checked;        // [nvn] pool_shadow_check: the pages to compare after the copies in
     std::vector<uint8_t> current;         // the copy holds the page's bytes as of its last copy in (under g_sh_mu)
     std::vector<uint8_t> writes;          // CPU writes seen after a copy in (saturating; render thread)
-    std::vector<uint64_t> pending;        // serial of the latest GPU write to the page not written back yet, 0: none (under g_sh_mu)
+    std::vector<ShadowWriteDependency> pending; // latest/prior GPU writes not written back yet (under g_sh_mu)
     bool touched = false;                 // listed in g_sh_touched (render thread)
 };
 
@@ -211,9 +211,9 @@ bool shadow_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     sc->guest = g->base + off;
     sc->size = size;
     sc->npages = (size + kShPage - 1) / kShPage;
-    const uint64_t delta = (reinterpret_cast<uint64_t>(sc->guest) - mem::kHeapBase) & (mem::kAllocGranularity - 1);
+    const uint64_t delta = (reinterpret_cast<uint64_t>(sc->guest) - mem::layout().heap_base) & (mem::kAllocGranularity - 1);
     if (!c.view && g->viewed) {
-        const uint64_t voff = reinterpret_cast<uint64_t>(sc->guest) - mem::kHeapBase - delta;
+        const uint64_t voff = reinterpret_cast<uint64_t>(sc->guest) - mem::layout().heap_base - delta;
         const uint64_t vsize = (delta + size + mem::kAllocGranularity - 1) & ~(mem::kAllocGranularity - 1);
         c.view = mem::heap_private_view(voff, std::min<uint64_t>(vsize, mem::heap_reserved() - voff));
     }
@@ -222,7 +222,7 @@ bool shadow_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     sc->need.assign(static_cast<size_t>((sc->npages + 63) / 64), 0);
     sc->current.assign(static_cast<size_t>(sc->npages), 0);
     sc->writes.assign(static_cast<size_t>(sc->npages), 0);
-    sc->pending.assign(static_cast<size_t>(sc->npages), 0);
+    sc->pending.assign(static_cast<size_t>(sc->npages), ShadowWriteDependency{});
     c.buffer = sc->buf.buffer;
     c.sh = sc;
     c.failed = false;
@@ -296,7 +296,7 @@ void shadow_gpu_write(uint64_t addr, uint64_t size) {
         if (end <= so || off >= so + s->size) continue;
         const uint64_t a = std::max<uint64_t>(off, so) - so, b = std::min<uint64_t>(end, so + s->size) - so;
         for (uint64_t p = a / kShPage; p <= (b - 1) / kShPage; ++p) {
-            s->pending[p] = serial;
+            s->pending[p].note(serial);
             if (s != dst->sh) s->current[p] = 0;            // the result lands in dst's copy only
         }
         if (s != dst->sh) g_sh_siblings.fetch_add(1, std::memory_order_relaxed);
@@ -321,7 +321,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     // Import through a small private view of the same section pages when the range lies in the heap's primary view (see mem::heap_private_view).
     uint8_t* import_ptr = reinterpret_cast<uint8_t*>(start);
     if (g->viewed) {
-        const uint64_t soff = start - mem::kHeapBase;
+        const uint64_t soff = start - mem::layout().heap_base;
         const uint64_t voff = soff & ~(mem::kAllocGranularity - 1);
         const uint64_t delta = soff - voff;
         const uint64_t vsize = (delta + size + mem::kAllocGranularity - 1) & ~(mem::kAllocGranularity - 1);
@@ -432,7 +432,7 @@ PoolGpu* import_pool(MemoryPool* p) {
     g->base = reinterpret_cast<uint8_t*>(start);
     g->size = size;
     static const bool use_view = config_get_bool("nvn", "pool_view", true);      // [nvn] pool_view = 0: import the pool's own address (slow)
-    g->viewed = use_view && mem::heap_exists() && start >= mem::kHeapBase && start + size <= mem::kHeapBase + mem::heap_reserved();
+    g->viewed = use_view && mem::heap_exists() && start >= mem::layout().heap_base && start + size <= mem::layout().heap_base + mem::heap_reserved();
     if (chunked) {
         g->stride = stride;
         g->clen = stride + import_overlap();
@@ -609,12 +609,12 @@ void shadow_before_submit(VkCommandBuffer cb, uint64_t serial) {
                 const uint64_t p = w * 64 + static_cast<uint64_t>(std::countr_zero(bits));
                 bits &= bits - 1;
                 if (p >= sc->npages) break;
-                if (sc->pending[p] == serial) writes_now = true;
+                if (sc->pending[p].latest == serial) writes_now = true;
                 const bool hot = sc->writes[p] >= kShadowHot;
                 if (sc->current[p] && sc->ww && !hot && mem::ww::page_valid(sc->ww, p)) continue;
-                if (sc->pending[p] && sc->pending[p] < serial) {
+                if (const uint64_t dependency = sc->pending[p].before(serial)) {
                     deferred.push_back({sc, p});
-                    wait_for = std::max(wait_for, sc->pending[p]);
+                    wait_for = std::max(wait_for, dependency);
                     g_sh_blocked.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
@@ -631,11 +631,12 @@ void shadow_before_submit(VkCommandBuffer cb, uint64_t serial) {
         if (lo < hi) vmaFlushAllocation(dev.allocator(), sc->buf.allocation, lo, hi - lo);
     }
     if (!deferred.empty()) {
-        wait_serial(wait_for, UINT64_MAX);          // its read_completed writes the results back (shadow_retire)
+        if (!wait_serial(wait_for, UINT64_MAX))     // its read_completed writes the results back (shadow_retire)
+            NXLOG_E(kTag, "shadow copy dependency wait failed for serial %llu", static_cast<unsigned long long>(wait_for));
         std::lock_guard<std::mutex> lk(g_sh_mu);
         for (const Deferred& d : deferred) {
             ShadowChunk* sc = d.sc;
-            if (sc->pending[d.p] && sc->pending[d.p] < serial) continue;   // cannot happen after the wait; keep the copy's result then
+            if (sc->pending[d.p].before(serial)) continue;   // failed wait: do not overwrite an unretired GPU result
             uint64_t lo = UINT64_MAX, hi = 0;
             if (sc->ww && sc->writes[d.p] < kShadowHot && !mem::ww::arm(sc->ww, d.p, 1)) sc->writes[d.p] = kShadowHot;   // armed first, as above
             copy_in(sc, d.p, lo, hi);
@@ -649,7 +650,7 @@ void shadow_before_submit(VkCommandBuffer cb, uint64_t serial) {
             for (size_t w = 0; w < sc->checked.size(); ++w)
                 for (uint64_t bits = sc->checked[w]; bits; bits &= bits - 1) {
                     const uint64_t p = w * 64 + static_cast<uint64_t>(std::countr_zero(bits));
-                    if (p >= sc->npages || sc->pending[p] || !sc->ww || !mem::ww::page_valid(sc->ww, p)) continue;
+                    if (p >= sc->npages || sc->pending[p].latest || !sc->ww || !mem::ww::page_valid(sc->ww, p)) continue;
                     const uint64_t o = p * kShPage, n = std::min<uint64_t>(kShPage, sc->size - o);
                     g_sh_check_pages.fetch_add(1, std::memory_order_relaxed);
                     if (!std::memcmp(sc->host + o, sc->guest + o, static_cast<size_t>(n))) continue;
@@ -721,7 +722,7 @@ void shadow_retire(uint64_t done) {
             if (b <= so || a >= so + s->size) continue;
             const uint64_t x = std::max<uint64_t>(a, so) - so, y = std::min<uint64_t>(b, so + s->size) - so;
             for (uint64_t p = x / kShPage; p <= (y - 1) / kShPage; ++p)
-                if (s->pending[p] && s->pending[p] <= done) s->pending[p] = 0;
+                s->pending[p].retire(done);
         }
     }
     g_sh_pending_min.store(g_sh_pending.empty() ? 0 : g_sh_pending.front().serial, std::memory_order_release);
@@ -1719,6 +1720,10 @@ void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
         bits_set(m->cpu_read.get(), (std::max(lo, base) - base) / kPageBytes, (std::min(hi, end) - 1 - base) / kPageBytes, true);
     }
     for (int waits = 0;; ) {
+        if (queue_error() != NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR) {
+            NXLOG_E(kTag, "compute out: cannot fetch from a halted NVN queue");
+            return;
+        }
         // rebuilt after every wait: entries may have changed or gone while the lock was free
         std::vector<size_t> idx, copy;
         uint64_t need = 0;
@@ -1735,9 +1740,16 @@ void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
             else { copy.push_back(i); need = std::max(need, e.serial); }
         }
         if (idx.empty()) return;
-        if (need && !serial_done(need) && !(rt && need >= cur) && waits < 8) {
+        if (need && !serial_done(need) && !(rt && need >= cur)) {
             lk.unlock();
-            if (!wait_serial(need, 5ull * 1000 * 1000 * 1000)) NXLOG_W(kTag, "compute out: waited 5 s for submission %llu to read its result", static_cast<unsigned long long>(need));
+            const bool completed = wait_serial(need, 5ull * 1000 * 1000 * 1000);
+            if (!completed) {
+                if (queue_error() != NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR || waits == 7) {
+                    NXLOG_E(kTag, "compute out: submission %llu did not complete; result not copied", static_cast<unsigned long long>(need));
+                    return;
+                }
+                NXLOG_W(kTag, "compute out: waited 5 s for submission %llu to read its result", static_cast<unsigned long long>(need));
+            }
             lk.lock();
             ++waits;
             continue;

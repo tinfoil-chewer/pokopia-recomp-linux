@@ -15,6 +15,10 @@ namespace nxrt::nvn::be::gpu {
 bool active();
 // True when the Vulkan back end can show debug labels (VK_EXT_debug_utils): the debug group commands are recorded only then. The stub reports false.
 bool debug_labels();
+// Sticky native queue failure; UNKNOWN does not invent a console MMU/engine fault classification.
+NVNqueueGetErrorResult queue_error();
+// Any thread. Count/report an unsupported operation; still log explicitly without a backend.
+void note_unsupported(const char* what);
 
 // ---- submission --------------------------------------------------------------------------------------------------------
 // Replays the lists on the render thread, in order, and returns when the commands are recorded into Vulkan (not when the GPU
@@ -46,6 +50,9 @@ void release_texture_gpu(Texture* t);
 void prefetch_pool(MemoryPool* p);
 // A program got its shaders: queue the recorded pipelines that use exactly these shaders (nvn_prewarm.cpp). A no-op without a back end.
 void prewarm_program_shaders(const ShaderInfo* const stages[6]);
+// Emulator-only opt-in: hardware-refused stages remain unlinked, never substituted or created.
+bool diagnostic_device_shader_refused(const ShaderInfo* shader, std::string& error);
+uint64_t diagnostic_device_shader_refusal_count();
 // A command buffer was recorded with this program bound (nvn_gpl.cpp): the shader parts of its pipelines are compiled first. Any thread.
 void program_bound(const ShaderInfo* const stages[6]);
 // The CPU wrote texture memory (nvnMemoryPoolFlushMappedRange, nvnTextureWriteTexels ...): upload again before the next use.
@@ -69,5 +76,6 @@ void set_window_modes(int origin_mode, int depth_mode);
 
 // ---- device facts for the api files ------------------------------------------------------------------------------------
 uint64_t timestamp_ns();                       // nvnDeviceGetCurrentTimestampInNanoseconds
+int device_info(int info, int virtual_value);   // ABI constants survive; native facts require a real backend.
 
 }  // namespace nxrt::nvn::be::gpu

@@ -2,7 +2,9 @@
 // Background preparation of texture upload data. See nvn_texprep.h for the design and the correctness argument.
 #include "nvn_texprep.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -83,16 +85,26 @@ const bool g_hitch_registered = (nxrt::hitch_add_counter("texprep_staged_kb", []
 State& S() { return *g_state; }
 
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out, bool& crashed) {
+#ifdef _WIN32
     __try {
         return prepare_texture(t, caps, out);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         crashed = true;
         return false;
     }
+#else
+    (void)t;
+    (void)caps;
+    crashed = false;
+    out.error = "fault-isolated background texture preparation is unavailable on POSIX";
+    NXLOG_E(kTag, "%s", out.error.c_str());
+    return false;
+#endif
 }
 
 // Reads the storage under SEH: a page the game unmapped must not take the process down.
 bool hash_guarded(const Texture& t, uint64_t& h) {
+#ifdef _WIN32
     __try {
         if (t.mem) {
             h = hash_bytes(t.mem, static_cast<size_t>(t.storage_size));
@@ -102,6 +114,12 @@ bool hash_guarded(const Texture& t, uint64_t& h) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+#else
+    (void)t;
+    (void)h;
+    NXLOG_E(kTag, "fault-isolated asynchronous texture hashing is unavailable on POSIX");
+    return false;
+#endif
 }
 
 uint64_t now_ns() { return ft::now_ns(); }
@@ -249,11 +267,15 @@ void worker_main() {
                 TexCaps full = s.caps;
                 full.cache_only = false;
                 full.encode_threads = 1;
+#ifdef _WIN32
                 const int prio = GetThreadPriority(GetCurrentThread());
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                 *res = PreparedTexture();
                 ok = prepare_guarded(*t, full, *res, crashed);
+#ifdef _WIN32
                 SetThreadPriority(GetCurrentThread(), prio);
+#endif
                 if (ok) s_transcoded.fetch_add(1, std::memory_order_relaxed);
             }
             ok = ok && hash_guarded(*t, h1) && h0 == h1;     // the storage must not have changed while the job read it
@@ -345,7 +367,13 @@ void init_once() {
             std::lock_guard<std::mutex> lk(S().mu);
             return static_cast<int64_t>(S().waiting.size());
         });
+#ifdef _WIN32
         const bool on = config_get_bool("nvn", "tex_prep", true);
+#else
+        const bool on = false;
+        if (config_get_bool("nvn", "tex_prep", true))
+            NXLOG_W(kTag, "background texture preparation requires fault-isolated guest reads, unavailable on POSIX; using synchronous preparation");
+#endif
         if (!on) {
             g_enabled.store(0);
             NXLOG_I(kTag, "background texture preparation is off");
@@ -386,8 +414,8 @@ void consider(Texture* t) {
             const gfx::DeviceFeatures& ft = gpu::device().features();
             S().caps.bc = ft.bc;
             S().caps.astc = ft.astc_ldr;
-            S().caps.bc7_transcode = true;
-            S().caps.upgrade = true;
+            S().caps.bc7_transcode = kTextureBc7Encoder;
+            S().caps.upgrade = kTextureBc7Encoder;
             S().caps.cache_only = true;
             S().caps.image_format = VK_FORMAT_UNDEFINED;   // whatever the cache entry holds; the user checks the format against its image
             S().caps_ready.store(true, std::memory_order_release);

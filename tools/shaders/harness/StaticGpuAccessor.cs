@@ -231,6 +231,7 @@ namespace SpirvHarness
         // DesktopHost (default, --host desktop): a desktop Vulkan 1.3 GPU with the choices Ryujinx's Vulkan backend
         // makes there (full precision, geometry shaders, float64). --host moltenvk reproduces Wonder's original answers.
         public static bool DesktopHost = true;
+        public static int HostSubgroupSize { get; set; } = 32;
         public bool QueryHostReducedPrecision() => !DesktopHost;         // Ryujinx does this on MoltenVK
         public bool QueryHostSupportsGeometryShader() => DesktopHost;
         public bool QueryHostSupportsGeometryShaderPassthrough() => false;
@@ -242,6 +243,6 @@ namespace SpirvHarness
         public bool QueryHostSupportsTextureShadowLod() => false;
         public bool QueryHostSupportsFragmentShaderInterlock() => false;   // S4d: no SPV_EXT_fragment_shader_interlock dependency (only the rare ordered-fragment shaders lose their ordering)
         public bool QueryHostSupportsShaderNonUniformIndexing() => true;
-        public int QueryHostSubgroupSize() => 32;
+        public int QueryHostSubgroupSize() => HostSubgroupSize;
     }
 }

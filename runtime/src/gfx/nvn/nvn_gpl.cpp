@@ -148,7 +148,7 @@ std::string bytes_of(char tag, const T& v) {
 // ---- keys: plain zero-initialised structs, compared as bytes ----------------------------------------------------------------------
 struct PreKey { uint64_t vs, gs, layout; uint8_t poly, clamp, neg, pad; uint32_t pad2; };
 struct FsKey { uint64_t fs, layout; };
-struct ViKey { uint32_t count; uint32_t pad; KeyAttr attr[16]; uint8_t instance[16]; uint8_t topology; uint8_t pad2[7]; };
+struct ViKey { uint32_t count; uint32_t pad; KeyAttr attr[kVertexSlots]; uint8_t instance[kVertexSlots]; uint8_t topology; uint8_t pad2[7]; };
 struct FoKey {
     uint32_t color_format[8], color_count, depth_format, stencil_format, samples;
     uint8_t blend_enable[8], blend_src_rgb[8], blend_dst_rgb[8], blend_src_a[8], blend_dst_a[8], blend_op_rgb[8], blend_op_a[8], write_mask[8];
@@ -173,9 +173,9 @@ std::string fs_key(const StageModules& sm, const ProgLayout& pl) {
 std::string vi_key(const GraphicsKey& key) {
     ViKey k;
     std::memset(&k, 0, sizeof k);
-    k.count = std::min<uint32_t>(key.attr_count, 16);
+    k.count = std::min<uint32_t>(key.attr_count, kVertexSlots);
     for (uint32_t i = 0; i < k.count; ++i) k.attr[i] = key.attr[i];
-    std::memcpy(k.instance, key.binding_instance, 16);
+    std::memcpy(k.instance, key.binding_instance, sizeof k.instance);
     k.topology = key.topology;
     return bytes_of('V', k);
 }
@@ -218,7 +218,7 @@ VkPipeline build_pre(VkShaderModule vs, VkShaderModule gs, const ProgLayout& pl,
     auto add = [&](VkShaderStageFlagBits bit, VkShaderModule m) {
         if (!m) return;
         st[n] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        st[n].pNext = subgroup32_info(bit);
+        st[n].pNext = shader_subgroup_info(bit);
         st[n].stage = bit;
         st[n].module = m;
         st[n].pName = "main";
@@ -252,7 +252,7 @@ VkPipeline build_pre(VkShaderModule vs, VkShaderModule gs, const ProgLayout& pl,
 VkPipeline build_fs(VkShaderModule fs, const ProgLayout& pl) {
     VkPipelineShaderStageCreateInfo st = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     st.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    st.pNext = subgroup32_info(VK_SHADER_STAGE_FRAGMENT_BIT);
+    st.pNext = shader_subgroup_info(VK_SHADER_STAGE_FRAGMENT_BIT);
     st.module = fs;
     st.pName = "main";
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -270,11 +270,12 @@ VkPipeline build_fs(VkShaderModule fs, const ProgLayout& pl) {
 }
 
 VkPipeline build_vi(const GraphicsKey& key) {
-    VkVertexInputBindingDescription vb[16];
-    VkVertexInputAttributeDescription va[16];
+    if (!vertex_inputs_supported(key)) return VK_NULL_HANDLE;
+    VkVertexInputBindingDescription vb[kVertexSlots];
+    VkVertexInputAttributeDescription va[kVertexSlots];
     uint32_t nvb = 0, nva = 0;
-    bool seen[16] = {};
-    for (uint32_t i = 0; i < key.attr_count && i < 16; ++i) {
+    bool seen[kVertexSlots] = {};
+    for (uint32_t i = 0; i < key.attr_count; ++i) {
         const KeyAttr& a = key.attr[i];
         va[nva++] = {a.location, a.binding, static_cast<VkFormat>(a.format), a.offset};
         if (!seen[a.binding]) {
@@ -454,7 +455,7 @@ void predict_int_attributes(GraphicsKey& k) {
     }
     const bool sg = g_pred_signed.load(std::memory_order_relaxed);
     for (const SpvIntSlot& sl : slots)
-        if (k.attr_count < 16) {
+        if (k.attr_count < kVertexSlots) {
             KeyAttr& a = k.attr[k.attr_count++];
             a.location = static_cast<uint8_t>(sl.location);
             a.format = sg ? VK_FORMAT_R32_SINT : VK_FORMAT_R32_UINT;
@@ -684,7 +685,7 @@ static void queue_program(const std::array<const ShaderInfo*, 3>& prog, bool fro
 }
 
 void gpl_program(const ShaderInfo* const stages[6], bool covered) {
-    if (!stages || stages[3] || stages[4] || !gpl_active()) return;   // tessellated programs are built whole
+    if (!stages || has_input_attachment(stages[1]) || stages[3] || stages[4] || !gpl_active()) return;   // tessellated programs are built whole
     std::array<const ShaderInfo*, 3> prog = {stages[0], stages[1], stages[2]};
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_stop) return;
@@ -710,7 +711,7 @@ void gpl_program(const ShaderInfo* const stages[6], bool covered) {
 // A command buffer was recorded with this program bound: a draw with it is at most a few frames away. Its shader parts go to the front of
 // the queue (once per program), whether or not they were queued when the game set the shaders.
 void gpl_program_bound(const ShaderInfo* const stages[6]) {
-    if (!stages || !stages[0] || !stages[1] || stages[3] || stages[4] || !gpl_active()) return;
+    if (!stages || !stages[0] || !stages[1] || has_input_attachment(stages[1]) || stages[3] || stages[4] || !gpl_active()) return;
     std::array<const ShaderInfo*, 3> prog = {stages[0], stages[1], stages[2]};
     std::lock_guard<std::mutex> lk(g_mu);
     ++g_stats.prog_bound;
@@ -756,7 +757,7 @@ void queue_exact_locked(const std::string& key, std::function<VkPipeline()> buil
 
 VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::shared_ptr<PipeUpgrade>* up, bool* pending) {
     if (pending) *pending = false;
-    if (!gpl_active()) return VK_NULL_HANDLE;
+    if (key.ordered_color || !gpl_active()) return VK_NULL_HANDLE;
     // stream-out and tessellated draws, and anything without both a vertex and a fragment shader, are built whole
     if (!key.stage[0] || !key.stage[1] || key.xfb || key.patch_control_points || key.tess[0] || key.tess[1]) return VK_NULL_HANDLE;
     NXFT("pipe.link");
@@ -838,7 +839,7 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
 
 namespace {
 bool link_eligible(const GraphicsKey& key) {
-    return key.stage[0] && key.stage[1] && !key.xfb && !key.patch_control_points && !key.tess[0] && !key.tess[1];
+    return key.stage[0] && key.stage[1] && !key.ordered_color && !key.xfb && !key.patch_control_points && !key.tess[0] && !key.tess[1];
 }
 RasterKey raster_of(const GraphicsKey& key) {
     RasterKey r;

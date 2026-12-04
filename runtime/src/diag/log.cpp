@@ -3,7 +3,8 @@
 
 #include "nxrt/config.h"
 
-#include <windows.h>
+#include "../kernel/host_sync.h"
+#include <chrono>
 
 #include <atomic>
 #include <cstdio>
@@ -94,11 +95,17 @@ void apply(const Resolved& r, bool only_if_uninit) {
     std::memset(g_counts, 0, sizeof g_counts);
     g_since_flush = 0;
 
+#ifdef _WIN32
     LARGE_INTEGER freq{}, now{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
     g_freq = freq.QuadPart > 0 ? freq.QuadPart : 1;
     g_t0 = now.QuadPart;
+#else
+    g_freq = 1000000000;
+    g_t0 = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
 
     if (!r.path.empty()) {
         if (r.keep_previous) rotate_previous(r.path);
@@ -113,9 +120,15 @@ void apply(const Resolved& r, bool only_if_uninit) {
 }
 
 double seconds_since_init_locked() {
+#ifdef _WIN32
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     return static_cast<double>(now.QuadPart - g_t0) / static_cast<double>(g_freq);
+#else
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return static_cast<double>(now - g_t0) / static_cast<double>(g_freq);
+#endif
 }
 
 }  // namespace
@@ -227,7 +240,7 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
     std::lock_guard<std::recursive_mutex> g(g_mu);
     char prefix[256];
     std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", seconds_since_init_locked(), kLevelLetters[li],
-                  static_cast<unsigned long>(GetCurrentThreadId()), t_name[0] ? t_name : "-");
+                  static_cast<unsigned long>(kernel::detail::host_thread_id()), t_name[0] ? t_name : "-");
     std::string line = prefix;
     line += tag ? tag : "";
     line += ": ";

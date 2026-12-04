@@ -5,7 +5,7 @@
 // them. Only the CPU's view is protected: the GPU reaches the same physical pages through its own import and never faults.
 //
 // Limits, all handled here or by the callers named:
-//  * Regions lie in the heap's primary view (mem::kHeapBase). A page the guest can also reach through an alias view (svcMapMemory and
+//  * Regions lie in the heap's primary view (mem::layout().heap_base). A page the guest can also reach through an alias view (svcMapMemory and
 //    friends, mem::heap_alias) is banned: a write through the alias would not fault. memory.cpp calls forget() for every change of
 //    mapping or protection it makes, so an armed page never ends up with a protection somebody else chose.
 //  * Writes by the operating system into guest memory (ReadFile into a buffer) do not raise an exception: the call fails instead. The file

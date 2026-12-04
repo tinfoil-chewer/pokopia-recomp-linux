@@ -5,6 +5,7 @@
 // The call path takes no lock. The site-list scheme the lifted callouts come from is ssbu-recomp's tools/lifter/relift_sites.py (via
 // recomp nxrecomp/program.py load_sites); nothing of ssbu's code is used here.
 #include "nxrt/hooks.h"
+#include "nxrt/lifecycle.h"
 
 #include <atomic>
 #include <memory>
@@ -136,6 +137,9 @@ void nx_site_inline(Ctx* c, uint64_t addr) {
     if (!s) return;
     auto it = s->find(addr);
     if (it == s->end()) return;
+#ifndef _WIN32
+    nxrt::lifecycle::Boundary boundary;
+#endif
     for (const auto& h : it->second.inl) {
         h->calls.fetch_add(1, std::memory_order_relaxed);
         h->inl(c, addr, h->user);
@@ -148,6 +152,9 @@ static int run_chain(Ctx* c, uint64_t addr, nxrt::HookKind kind) {
     if (!s) return 0;
     auto it = s->find(addr);
     if (it == s->end()) return 0;
+#ifndef _WIN32
+    nxrt::lifecycle::Boundary boundary;
+#endif
     for (const auto& h : nxrt::chain_of(it->second, kind)) {
         h->calls.fetch_add(1, std::memory_order_relaxed);
         if (h->site(c, addr, h->user)) return 1;

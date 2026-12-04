@@ -35,7 +35,7 @@ DWORD prot_of(uint64_t addr) {
 ww::Region* setup() {
     mem::shutdown();
     if (!mem::init() || !mem::heap_create(kHeap) || !mem::heap_commit(0, kPages * kPg)) return nullptr;
-    return ww::region_create(mem::kHeapBase, kPages * kPg);
+    return ww::region_create(mem::layout().heap_base, kPages * kPg);
 }
 
 void teardown(ww::Region* r) {
@@ -51,22 +51,22 @@ NXTEST(arm_then_write_releases_the_page) {
     CHECK_EQ(ww::region_pages(r), kPages);
     CHECK(ww::arm(r, 2, 4));
     CHECK(ww::all_valid(r, 2, 4));
-    CHECK_EQ(prot_of(mem::kHeapBase + 3 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK_EQ(prot_of(mem::layout().heap_base + 3 * kPg), static_cast<DWORD>(PAGE_READONLY));
     std::vector<uint64_t> w;
     ww::take_written(r, w);
     CHECK(w.empty());
     const uint64_t before = ww::faults();
-    *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + 3 * kPg + 8) = 0x1234;   // faults once, then goes through
-    CHECK_EQ(*reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + 3 * kPg + 8), 0x1234u);
+    *reinterpret_cast<volatile uint32_t*>(mem::layout().heap_base + 3 * kPg + 8) = 0x1234;   // faults once, then goes through
+    CHECK_EQ(*reinterpret_cast<volatile uint32_t*>(mem::layout().heap_base + 3 * kPg + 8), 0x1234u);
     CHECK_EQ(ww::faults(), before + 1);
     CHECK(!ww::page_valid(r, 3));
     CHECK(ww::page_valid(r, 2) && ww::page_valid(r, 4) && ww::page_valid(r, 5));
-    CHECK_EQ(prot_of(mem::kHeapBase + 3 * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK_EQ(prot_of(mem::layout().heap_base + 3 * kPg), static_cast<DWORD>(PAGE_READWRITE));
     ww::take_written(r, w);
     CHECK(w.size() == 1 && w[0] == 3);
     ww::invalidate(r, 4, 1);                                  // the owner wrote it (GPU): not valid, still read-only
     CHECK(!ww::page_valid(r, 4));
-    CHECK_EQ(prot_of(mem::kHeapBase + 4 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK_EQ(prot_of(mem::layout().heap_base + 4 * kPg), static_cast<DWORD>(PAGE_READONLY));
     CHECK(ww::arm(r, 2, 4));                                  // re-arming a mix of armed and released pages
     CHECK(ww::all_valid(r, 2, 4));
     teardown(r);
@@ -77,8 +77,8 @@ NXTEST(destroy_makes_pages_writable) {
     REQUIRE(r != nullptr);
     CHECK(ww::arm(r, 0, kPages));
     ww::region_destroy(r);
-    CHECK_EQ(prot_of(mem::kHeapBase), static_cast<DWORD>(PAGE_READWRITE));
-    *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + 10 * kPg) = 7;      // no region: a plain write
+    CHECK_EQ(prot_of(mem::layout().heap_base), static_cast<DWORD>(PAGE_READWRITE));
+    *reinterpret_cast<volatile uint32_t*>(mem::layout().heap_base + 10 * kPg) = 7;      // no region: a plain write
     mem::shutdown();
 }
 
@@ -96,7 +96,7 @@ NXTEST(file_read_into_armed_pages) {
     std::fclose(f);
     HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING * 0, nullptr);
     REQUIRE(h != INVALID_HANDLE_VALUE);
-    uint8_t* dst = reinterpret_cast<uint8_t*>(mem::kHeapBase + 8 * kPg);
+    uint8_t* dst = reinterpret_cast<uint8_t*>(mem::layout().heap_base + 8 * kPg);
     CHECK(ww::arm(r, 8, 3));
     DWORD got = 0;
     SetFilePointer(h, 0, nullptr, FILE_BEGIN);
@@ -119,18 +119,18 @@ NXTEST(memory_module_changes_are_respected) {
     ww::Region* r = setup();
     REQUIRE(r != nullptr);
     CHECK(ww::arm(r, 20, 2));
-    CHECK(mem::protect(mem::kHeapBase + 20 * kPg, kPg, mem::Prot::R));   // the guest's own protection wins over the tracker's
+    CHECK(mem::protect(mem::layout().heap_base + 20 * kPg, kPg, mem::Prot::R));   // the guest's own protection wins over the tracker's
     CHECK(!ww::page_valid(r, 20));
     CHECK(ww::page_valid(r, 21));
-    CHECK_EQ(prot_of(mem::kHeapBase + 20 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK_EQ(prot_of(mem::layout().heap_base + 20 * kPg), static_cast<DWORD>(PAGE_READONLY));
     CHECK(!ww::arm(r, 20, 1));                                 // a page the guest made read-only is not armed
-    CHECK(mem::protect(mem::kHeapBase + 20 * kPg, kPg, mem::Prot::RW));
+    CHECK(mem::protect(mem::layout().heap_base + 20 * kPg, kPg, mem::Prot::RW));
     CHECK(ww::arm(r, 20, 1));
     CHECK(mem::heap_alias(0x10000, 0x10000) != 0);             // pages 16..31 get a second view: banned
     CHECK(ww::page_banned(r, 20));
     CHECK(!ww::page_valid(r, 20) && !ww::page_valid(r, 21));
     CHECK(!ww::arm(r, 16, 1));
-    CHECK_EQ(prot_of(mem::kHeapBase + 21 * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK_EQ(prot_of(mem::layout().heap_base + 21 * kPg), static_cast<DWORD>(PAGE_READWRITE));
     CHECK(ww::arm(r, 2, 1));                                   // pages outside the alias still work
     teardown(r);
 }
@@ -143,7 +143,7 @@ NXTEST(writer_thread_while_arming) {
     std::thread t([&] {
         uint32_t n = 0;
         while (!stop.load()) {
-            for (uint64_t p = 0; p < 16; ++p) *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + p * kPg + (n % 1024) * 4) = n;
+            for (uint64_t p = 0; p < 16; ++p) *reinterpret_cast<volatile uint32_t*>(mem::layout().heap_base + p * kPg + (n % 1024) * 4) = n;
             ++n;
             writes.fetch_add(16);
         }
@@ -158,11 +158,11 @@ NXTEST(writer_thread_while_arming) {
     CHECK(writes.load() > 0);
     // Invariant: a valid page is read-only; a page that is not armed is writable.
     for (uint64_t p = 0; p < 20; ++p) {
-        const DWORD pr = prot_of(mem::kHeapBase + p * kPg);
+        const DWORD pr = prot_of(mem::layout().heap_base + p * kPg);
         if (ww::page_valid(r, p)) CHECK_EQ(pr, static_cast<DWORD>(PAGE_READONLY));
         CHECK(pr == PAGE_READONLY || pr == PAGE_READWRITE);
     }
-    for (uint64_t p = 0; p < 16; ++p) *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + p * kPg) = 1;   // every page still writable through faults
+    for (uint64_t p = 0; p < 16; ++p) *reinterpret_cast<volatile uint32_t*>(mem::layout().heap_base + p * kPg) = 1;   // every page still writable through faults
     for (uint64_t p = 0; p < 16; ++p) CHECK(!ww::page_valid(r, p));
     teardown(r);
 }
@@ -188,19 +188,19 @@ NXTEST(foreign_fault_passes_on_at_once) {
     ww::Region* r = setup();
     REQUIRE(r != nullptr);
     DWORD was = 0;
-    REQUIRE(VirtualProtect(reinterpret_cast<void*>(mem::kHeapBase + 30 * kPg), kPg, PAGE_READONLY, &was));   // inside the region, not armed by us
+    REQUIRE(VirtualProtect(reinterpret_cast<void*>(mem::layout().heap_base + 30 * kPg), kPg, PAGE_READONLY, &was));   // inside the region, not armed by us
     const uint64_t faults0 = ww::faults(), waits0 = ww::fault_waits();
-    CHECK(write_passes_or_faults(mem::kHeapBase + 30 * kPg + 16));          // nobody is releasing: not ours, no waiting
-    CHECK(write_passes_or_faults(mem::kHeapBase + 30 * kPg + 32));
+    CHECK(write_passes_or_faults(mem::layout().heap_base + 30 * kPg + 16));          // nobody is releasing: not ours, no waiting
+    CHECK(write_passes_or_faults(mem::layout().heap_base + 30 * kPg + 32));
     CHECK_EQ(ww::fault_waits(), waits0);
     CHECK_EQ(ww::faults(), faults0);
-    CHECK_EQ(prot_of(mem::kHeapBase + 30 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK_EQ(prot_of(mem::layout().heap_base + 30 * kPg), static_cast<DWORD>(PAGE_READONLY));
     // an armed page next to it is still handled
     CHECK(ww::arm(r, 31, 1));
-    CHECK(!write_passes_or_faults(mem::kHeapBase + 31 * kPg));
+    CHECK(!write_passes_or_faults(mem::layout().heap_base + 31 * kPg));
     CHECK_EQ(ww::faults(), faults0 + 1);
     // after a release has finished, a second fault on the same page (a late writer) finds it writable and goes on without waiting
-    CHECK(!write_passes_or_faults(mem::kHeapBase + 31 * kPg + 4));
+    CHECK(!write_passes_or_faults(mem::layout().heap_base + 31 * kPg + 4));
     teardown(r);
 }
 
@@ -215,7 +215,7 @@ NXTEST(writers_race_for_the_same_armed_pages) {
             uint32_t n = static_cast<uint32_t>(t);
             while (!stop.load()) {
                 for (uint64_t p = 0; p < 8; ++p)
-                    if (write_passes_or_faults(mem::kHeapBase + p * kPg + (n % 1024) * 4)) failed.fetch_add(1);   // a fault the tracker did not handle
+                    if (write_passes_or_faults(mem::layout().heap_base + p * kPg + (n % 1024) * 4)) failed.fetch_add(1);   // a fault the tracker did not handle
                 ++n;
             }
         });

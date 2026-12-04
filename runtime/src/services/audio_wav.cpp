@@ -110,6 +110,9 @@ public:
 
     uint32_t queued_frames() override { return inner_->queued_frames(); }
     bool has_device_clock() const override { return inner_->has_device_clock(); }
+    bool available() const override { return inner_->available(); }
+    uint64_t generation() const override { return inner_->generation(); }
+    void set_active(bool active) override { inner_->set_active(active); }
     const char* name() const override { return name_.c_str(); }
 
     SinkStats stats() override {
@@ -205,7 +208,11 @@ WavWriter::~WavWriter() { close(); }
 bool WavWriter::open(const std::string& path, uint32_t sample_rate, uint32_t channels) {
     close();
     if (sample_rate == 0 || channels == 0) return false;
+#ifdef _WIN32
     file_ = _wfopen(std::filesystem::path(path).c_str(), L"wb+");
+#else
+    file_ = std::fopen(path.c_str(), "wb+");
+#endif
     if (!file_) return false;
 
     sample_rate_ = sample_rate;

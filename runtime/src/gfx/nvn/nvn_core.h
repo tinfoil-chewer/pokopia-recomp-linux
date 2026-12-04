@@ -258,6 +258,7 @@ struct Program : Obj {
     uint64_t code_hash[6] = {};
     char missing[64] = {};                  // keys of the blocks SetShaders found no translation for (trace: "cs -" dispatches)
     bool linked = false;
+    bool device_refused = false;            // emulator diagnostic: no stage of this program is usable
     uint32_t serial = 0;
     std::atomic<uint8_t> gpl_bound{0};      // 1 once a command buffer was recorded with these shaders (the shader parts are queued first); reset by SetShaders
     std::string label;

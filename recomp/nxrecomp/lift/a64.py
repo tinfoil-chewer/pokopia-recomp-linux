@@ -111,6 +111,7 @@ class Fn:
         self.entry, self.end, self.env = entry, end, env
         self.has_br_fallback = False     # an unresolved `br`: the function ends in a dispatch over all its instructions
         self.targets = set()             # addresses inside the function that a goto needs a label for
+        self.block_entries = set()       # fall-through / return continuations after control transfers
 
     def jump(self, target):
         if self.entry <= target < self.end:
@@ -190,6 +191,10 @@ class Fn:
 
     # ---- branches and system
     def branch(self, w, pc):
+        if (bits(w, 30, 26) == 5 or bits(w, 31, 24) == 0x54
+                or bits(w, 30, 25) in (0x1a, 0x1b) or bits(w, 31, 25) == 0x6b
+                or (w & 0xffe0001f) == 0xd4000001):
+            self.block_entries.add(pc + 4)
         if bits(w, 30, 26) == 5:
             target = pc + sext(bits(w, 25, 0), 26) * 4
             if bits(w, 31, 31):

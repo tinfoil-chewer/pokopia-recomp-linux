@@ -3,6 +3,8 @@
 // layers (window focus, settings UI) call to change console state. Implemented in the .cpp of the service named in each comment.
 #pragma once
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 
 namespace nxrt::services {
@@ -22,9 +24,37 @@ uint32_t account_save_size(uint64_t uid_hi, uint64_t uid_lo, int64_t* size, int6
 // event signalled) and updates the state the getters report.
 namespace amctl {
 void set_docked(bool docked);          // OperationModeChanged (30) + PerformanceModeChanged (31); GetOperationMode/GetPerformanceMode follow
-void set_focus(bool in_focus);         // FocusStateChanged (15); GetCurrentFocusState: 1 = InFocus, 2 = OutOfFocus
+void set_focus(bool in_focus);         // actual host focus; queues message 15. POSIX requires this before granting foreground rights.
+void set_host_state(bool resumed, bool focused, bool surface_available); // Android lifecycle; drives cooperative POSIX suspension
+uint32_t set_focus_handling_mode(uint8_t first, uint8_t second, uint8_t third);
+uint32_t set_out_of_focus_suspending(bool enabled);
 bool docked();
 bool in_focus();
+#ifndef _WIN32
+// Embedding owns the live GPU-fault source. Success transfers a fresh readable
+// event handle; failure must not allocate one. Empty unbinds; AM reset unbinds.
+using GpuErrorEventProvider = std::function<uint32_t(uint32_t*)>;
+void set_gpu_error_event_provider(GpuErrorEventProvider provider);
+// Virtual quality policy (10/20/30), read by the guest; not a host-resolution change.
+uint32_t set_graphics_scale(uint32_t scale);
+// Requested virtual performance profiles only; never measured Android clock rates.
+struct PerformanceSnapshot {
+    uint32_t mode, cpu_boost_mode;
+    uint32_t configuration[2];
+    bool cpu_overclock_enabled;
+};
+PerformanceSnapshot performance_snapshot();
+uint32_t set_cpu_boost_mode(uint32_t mode);
+uint32_t set_performance_mode(uint32_t mode);
+uint32_t set_performance_configuration(uint32_t mode, uint32_t configuration);
+void set_cpu_overclock_enabled(bool enabled);
+bool application_running();
+// Exit controller only: queue AppletMessage_ExitRequest (4), not termination itself.
+void notify_exit_request();
+// Last SetTerminateResult value for the embedding's guest-termination reporting.
+// Unset is distinct from ResultSuccess. Setting it does not request termination.
+std::optional<uint32_t> termination_result();
+#endif
 }  // namespace amctl
 
 // ---- the software keyboard library applet (am.cpp, swkbd_prompt.cpp) ---------------------------------------------------------------
@@ -53,6 +83,8 @@ namespace viapi {
 // A new readable handle of the display's 60 Hz vsync event (starts the vsync thread on first use); 0 when no handle is left. For the
 // Switch 2 nn::vi functions that answer on the host (core/switch2.cpp).
 uint32_t display_vsync_handle();
+// Quiesced guest callers only; join the clock and isolate subsequent handles.
+void reset_display_vsync();
 }
 
 // ---- acc (acc.cpp) ----------------------------------------------------------------------------------------------------------------

@@ -26,6 +26,7 @@
 #include "../audren_types.h"
 #include "AudioRenderSystem.h"
 #include "nxrt/kernel.h"
+#include "nxrt/audio_sink.h"
 #include "nxrt/log.h"
 
 namespace nxrt::audren {
@@ -254,6 +255,14 @@ class AudioRendererManager {
         int stallLogs = 0;
 
         while (_isRunning.load()) {
+            if (!::nxrt::audio::host_active()
+#ifndef _WIN32
+                || !::nxrt::audio::sink()->available()
+#endif
+            ) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
             const auto frameStart = std::chrono::steady_clock::now();
 
             {

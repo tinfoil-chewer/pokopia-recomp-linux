@@ -118,6 +118,7 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
     p->missing[0] = 0;
     ++p->serial;
     p->linked = false;
+    p->device_refused = false;
     p->gpl_bound.store(0, std::memory_order_relaxed);
     if (count > 0 && !shaders) return 0;
 
@@ -145,8 +146,22 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
             all_found = false;
             continue;
         }
+        std::string admission_error;
+        if (gpu::diagnostic_device_shader_refused(si, admission_error)) {
+            p->device_refused = true;
+            const size_t used = std::strlen(p->missing);
+            std::snprintf(p->missing + used, sizeof p->missing - used, "%s%s", used ? "," : "", si->hash.c_str());
+            all_found = false;
+            continue;
+        }
         p->stage[stage] = si;
         p->code_hash[stage] = parse_hash(si->hash);
+    }
+    if (p->device_refused) {
+        for (int s = 0; s < 6; ++s) {
+            p->stage[s] = nullptr;
+            p->code_hash[s] = 0;
+        }
     }
     p->linked = all_found;
     if (all_found && gpu::active()) gpu::prewarm_program_shaders(p->stage);

@@ -7,10 +7,12 @@
 //   IAudioDevice                      0 ListAudioDeviceName .. 17 AcquireAudioInputDeviceNotification (virtual output devices)
 // Adapted from Ryujinx src/Ryujinx.Horizon/Sdk/Audio/Detail/{AudioRendererManager,AudioRenderer,AudioDevice}.cs (MIT).
 // The renderer DSP runs on its own thread paced by the host clock (5 ms frames) and writes PCM to nxrt::audio::sink().
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 
 #include "audren/Integration/HostAudioDevice.h"
 #include "audren/Integration/IWritableEvent.h"
@@ -150,11 +152,22 @@ public:
         };
         add_cmd(4, "RequestUpdate", update);
         add_cmd(5, "Start", [s](Request&, Response&) -> uint32_t {
+#ifndef _WIN32
+            if (!audio::claim_output(s)) return res(kAudioModule, 1);
+            if (!audren::PrepareHostAudioOutput(audren::Constants::TargetSampleRate, configured_channels())) {
+                audio::release_output(s);
+                return res(kAudioModule, 1);
+            }
+#endif
             s->Start();
             return 0;
         });
-        add_cmd(6, "Stop", [s](Request&, Response&) -> uint32_t {
+        add_cmd(6, "Stop", [s, mgr = mgr_](Request&, Response&) -> uint32_t {
             s->Stop();
+#ifndef _WIN32
+            mgr->Processor.DiscardSession(s->GetSessionId());
+            audio::release_output(s);
+#endif
             return 0;
         });
         add_cmd(7, "QuerySystemEvent", [s](Request&, Response& rsp) -> uint32_t {
@@ -183,12 +196,25 @@ public:
             return 0;
         });
     }
-    ~AudioRendererObj() override { g_audren_renderers.sub(1); }
+    ~AudioRendererObj() override {
+#ifndef _WIN32
+        const void* owner = sys_.get();
+        sys_.reset();
+        audio::release_output(owner);
+#endif
+        g_audren_renderers.sub(1);
+    }
 
     void on_close() override {
         // The renderer leaves the manager (its destructor unregisters the session and joins the DSP thread when it was the last one).
         std::lock_guard<std::mutex> lk(st().mu);
+        const void* owner = sys_.get();
         sys_.reset();
+#ifndef _WIN32
+        audio::release_output(owner);
+#else
+        (void)owner;
+#endif
         NXLOG_D("audren", "audio renderer closed");
     }
 
@@ -203,8 +229,11 @@ struct DeviceName {
     char name[0x100];
 };
 
-std::shared_ptr<Service> make_audio_device(uint32_t revision) {
-    return make_iface("nn::audio::detail::IAudioDevice", [revision](Service& s) {
+// These are virtual Switch output names/configured channels, not Android route
+// telemetry. On POSIX the manager validates revision-aware opens; these fixed reply
+// layouts do not vary across the supported revisions.
+std::shared_ptr<Service> make_audio_device([[maybe_unused]] uint32_t revision) {
+    return make_iface("nn::audio::detail::IAudioDevice", [](Service& s) {
         auto list_names = [](Request& req, Response& rsp) -> uint32_t {
             const ipc::Buffer out = req.out_buf(0);
             const size_t cap = static_cast<size_t>(out.size / sizeof(DeviceName));
@@ -223,27 +252,45 @@ std::shared_ptr<Service> make_audio_device(uint32_t revision) {
         auto find_device = [](const Request& req) -> int {
             const ipc::Buffer in = req.in_buf(0);
             if (!in.addr || in.size < 1) return -1;
-            const std::string name(reinterpret_cast<const char*>(buf_ptr(in)), strnlen(reinterpret_cast<const char*>(buf_ptr(in)), 0x100));
-            for (size_t i = 0; i < std::size(kDevices); ++i)
-                if (name == kDevices[i].name) return static_cast<int>(i);
+            const size_t length = std::min<size_t>(static_cast<size_t>(in.size), 0x100);
+            const std::string name(reinterpret_cast<const char*>(buf_ptr(in)), strnlen(reinterpret_cast<const char*>(buf_ptr(in)), length));
+            for (size_t i = 0; i < std::size(kDevices); ++i) {
+                if (name != kDevices[i].name) continue;
+#ifndef _WIN32
+                if (name == "AudioUsbDeviceOutput") return -1; // not offered by this virtual device model
+#endif
+                return static_cast<int>(i);
+            }
             return -1;
         };
         auto set_volume = [find_device](Request& req, Response&) -> uint32_t {
             const int d = find_device(req);
+#ifndef _WIN32
+            if (d < 0) return res(kAudioModule, 1);
+            // No host-route gain exists for these virtual devices. Unity is the
+            // actual fixed device gain; do not acknowledge an unapplied change.
+            if (req.in_size < sizeof(float) || req.arg<float>(0) != 1.0f) return kResultNotImplemented;
+#else
             if (d >= 0) {
                 std::lock_guard<std::mutex> lk(st().mu);
                 st().device_volume[d] = req.arg<float>(0);
             }
+#endif
             return 0;
         };
         auto get_volume = [find_device](Request& req, Response& rsp) -> uint32_t {
             const int d = find_device(req);
+#ifndef _WIN32
+            if (d < 0) return res(kAudioModule, 1);
+            rsp.push<float>(1.0f);
+#else
             float v = 0.0f;
             if (d >= 0) {
                 std::lock_guard<std::mutex> lk(st().mu);
                 v = st().device_volume[d];
             }
             rsp.push<float>(v);
+#endif
             return 0;
         };
         auto active_name = [](Request& req, Response&) -> uint32_t {
@@ -258,8 +305,19 @@ std::shared_ptr<Service> make_audio_device(uint32_t revision) {
         auto event_cmd = [](size_t which) {
             return [which](Request&, Response& rsp) -> uint32_t {
                 std::lock_guard<std::mutex> lk(st().mu);
-                if (!st().device_events[which]) st().device_events[which] = std::make_shared<ServiceEvent>(false);
-                rsp.out_copy.push_back(st().device_events[which]->new_handle());
+                try {
+                    rsp.out_copy.reserve(rsp.out_copy.size() + 1);
+                    if (!st().device_events[which]) st().device_events[which] = std::make_shared<ServiceEvent>(false);
+                    const auto handle = st().device_events[which]->new_handle();
+                    if (!handle) {
+                        NXLOG_W("audren", "QueryAudioDevice event %zu: no kernel handle available", which);
+                        return kernel::kOutOfHandles;
+                    }
+                    rsp.out_copy.push_back(handle);
+                } catch (const std::bad_alloc&) {
+                    NXLOG_W("audren", "QueryAudioDevice event %zu: allocation failed", which);
+                    return kernel::kOutOfMemory;
+                }
                 return 0;
             };
         };
@@ -284,15 +342,22 @@ std::shared_ptr<Service> make_audio_device(uint32_t revision) {
         s.add_cmd(15, "AcquireAudioOutputDeviceNotification", not_implemented);
         s.add_cmd(16, "ReleaseAudioOutputDeviceNotification", not_implemented);
         s.add_cmd(17, "AcquireAudioInputDeviceNotification", not_implemented);
-        (void)revision;
     });
 }
 
 // ---- audren:u -----------------------------------------------------------------------------------------------------------------------
 
 uint32_t open_renderer(Request& req, Response& rsp, bool manual) {
+#ifndef _WIN32
+    if (manual) return kResultNotImplemented;
+#endif
     if (req.in_size < 0x48) return kResultNotImplemented;
     audren::AudioRendererConfiguration cfg = read_config(req);
+#ifndef _WIN32
+    if (!audren::BehaviourInfo::CheckValidRevision(cfg.revision)) return kResultUnsupportedRevision;
+    if (cfg.execution_mode != audren::server::AudioRendererExecutionMode::Auto ||
+        cfg.rendering_device != audren::server::AudioRendererRenderingDevice::Dsp) return kResultNotImplemented;
+#endif
     // OpenAudioRenderer: config (0x34), u64 work buffer size at 0x38, u64 aruid at 0x40; copy handles: the work buffer transfer memory, the process.
     // OpenAudioRendererForManualExecution: config, u64 work buffer address at 0x38, u64 size at 0x40, u64 aruid at 0x48 (and the process handle).
     uint64_t work_addr = 0, size = 0, user = 0;
@@ -337,6 +402,10 @@ std::shared_ptr<Service> make_audren() {
             NXLOG_W("audren", "library revision REV%d is not supported", audren::BehaviourInfo::GetRevisionNumber(cfg.revision));
             return kResultUnsupportedRevision;
         }
+#ifndef _WIN32
+        if (cfg.execution_mode != audren::server::AudioRendererExecutionMode::Auto ||
+            cfg.rendering_device != audren::server::AudioRendererRenderingDevice::Dsp) return kResultNotImplemented;
+#endif
         const int64_t size = static_cast<int64_t>(audren::AudioRendererManager::GetWorkBufferSize(cfg));
         NXLOG_D("audren", "GetWorkBufferSize = 0x%llx", static_cast<unsigned long long>(size));
         rsp.push<int64_t>(size);
@@ -348,7 +417,15 @@ std::shared_ptr<Service> make_audren() {
     });
     s->add_cmd(3, "OpenAudioRendererForManualExecution", [](Request& req, Response& rsp) -> uint32_t { return open_renderer(req, rsp, true); });
     s->add_cmd(4, "GetAudioDeviceServiceWithRevisionInfo", [](Request& req, Response& rsp) -> uint32_t {
+#ifndef _WIN32
+        // HIPC arguments: u32 revision at 0, padding, u64 aruid at 8.
+        if (req.in_size < 16) return kResultNotImplemented;
+        const uint32_t revision = req.arg<uint32_t>(0);
+        if (!audren::BehaviourInfo::CheckValidRevision(static_cast<int32_t>(revision))) return kResultUnsupportedRevision;
+        rsp.push_object(make_audio_device(revision));
+#else
         rsp.push_object(make_audio_device(req.arg<uint32_t>(8)));
+#endif
         return 0;
     });
     return s;
@@ -385,7 +462,8 @@ void register_audio() {
 void audio_reset() {
     {
         std::lock_guard<std::mutex> lk(st().mu);
-        st().manager.reset();   // disposes the sessions and joins the DSP thread
+        if (st().manager) st().manager->Dispose(); // sessions may still hold shared references to the manager
+        st().manager.reset();
         st().driver.reset();
         for (auto& e : st().events) e.reset();
         for (auto& e : st().device_events) e.reset();

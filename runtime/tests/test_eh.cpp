@@ -9,11 +9,20 @@
 // Fmid: CFA = sp + 16, x30 at CFA-8.
 #include <cstring>
 #include <string>
+#include <thread>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "nxrt/dispatch.h"
 #include "nxrt/eh.h"
 #include "nxrt/hooks.h"
+#include "nxrt/kernel.h"
+#include "nxrt/lifecycle.h"
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "nxrt/module.h"
 #include "nxrt/nxmodule.h"
 #include "test_framework.h"
@@ -71,6 +80,12 @@ alignas(16) uint64_t g_stack[512];
 uint64_t stack_top() { return reinterpret_cast<uint64_t>(g_stack + 512); }
 void put(uint64_t addr, uint64_t v) { std::memcpy(reinterpret_cast<void*>(addr), &v, 8); }
 
+struct GuestFixture {
+    bool was_initialized = nxrt::mem::initialised();
+    uint64_t base = nxrt::mem::alloc_kernel(0x1000);
+    ~GuestFixture() { if (!was_initialized) nxrt::mem::shutdown(); }
+};
+
 // observations made by the host "guest code"
 struct Seen {
     int body_calls = 0, handler_runs = 0, cleanup_runs = 0;
@@ -82,7 +97,6 @@ struct Seen {
     int order = 0, cleanup_order = 0, handler_order = 0;
 };
 Seen g_seen;
-::Ctx* g_ctx_for_cleanup = nullptr;
 
 nxrt::eh::Thrown make_thrown(uint64_t exc, uint64_t type) {
     nxrt::eh::Thrown t;
@@ -204,6 +218,56 @@ NXTEST(catch_all_takes_other_types_with_selector_2) {
     nx_catch_call(&c2, fmain_body);
     CHECK_EQ(g_seen.handler_runs, 1);
     CHECK_EQ(g_seen.x1, 2u);
+}
+
+NXTEST(catch_landing_restores_host_dispatch_bookkeeping) {
+    reset_world();
+    REQUIRE(register_module());
+#ifndef _WIN32
+    const uint32_t adopted = kernel::main_thread_adopt(0x100000, "eh-lifecycle");
+    REQUIRE(adopted != 0);
+#endif
+    struct Body {
+        static void run(::Ctx* c, uint64_t pad) {
+            if (!pad) {
+#ifndef _WIN32
+                lifecycle::Boundary boundary(lifecycle::BoundaryKind::GuestUnwind);
+#endif
+                c->in_import = "inner-import";
+                c->import_from = 0x1234;
+                nxrt::hle_restore_current("inner-hle");
+                nxrt::host_callback_restore(0x40);
+                fmain_body(c, pad);
+                return;
+            }
+            fmain_body(c, pad);
+        }
+    };
+    ::Ctx c{};
+    c.x[31] = stack_top();
+    c.in_import = "outer-import";
+    c.import_from = 0x5678;
+    const char* saved_hle = nxrt::hle_current_name();
+    const uint32_t saved_flags = nxrt::host_callback_flags();
+    nxrt::hle_restore_current("outer-hle");
+    nxrt::host_callback_restore(0x20);
+    nx_catch_call(&c, Body::run);
+#ifndef _WIN32
+    const auto boundary = lifecycle::boundary_state();
+    kernel::main_thread_release();
+    kernel::handle_close(adopted);
+    kernel::kernel_reset();
+    CHECK_EQ(boundary.depth, size_t{0});
+    CHECK_EQ(boundary.barriers, size_t{0});
+#endif
+    CHECK_EQ(g_seen.handler_runs, 1);
+    CHECK(std::strcmp(c.in_import, "outer-import") == 0);
+    CHECK_EQ(c.import_from, 0x5678u);
+    CHECK(std::strcmp(nxrt::hle_current_name(), "outer-hle") == 0);
+    CHECK_EQ(nxrt::host_callback_flags(), 0x20u);
+    CHECK_EQ(nxrt::eh::catch_frame_depth(), 0u);
+    nxrt::hle_restore_current(saved_hle);
+    nxrt::host_callback_restore(saved_flags);
 }
 
 NXTEST(no_handler_returns_end_of_stack_and_leaves_registers) {
@@ -483,6 +547,51 @@ NXTEST(terminate_handler_gets_a_backtrace) {
     nxrt::eh::set_terminate_handler(nullptr);
 }
 
+NXTEST(catch_frames_belong_to_the_calling_host_thread) {
+    struct Body {
+        static void inner(::Ctx* c, uint64_t) { c->x[0] = nxrt::eh::catch_frame_depth(); }
+        static void outer(::Ctx* c, uint64_t) {
+            uint64_t before = 99, inside = 99, after = 99;
+            std::thread worker([&] {
+                before = nxrt::eh::catch_frame_depth();
+                ::Ctx other{};
+                nx_catch_call(&other, inner);
+                inside = other.x[0];
+                after = nxrt::eh::catch_frame_depth();
+            });
+            worker.join();
+            c->x[0] = nxrt::eh::catch_frame_depth();
+            c->x[1] = before;
+            c->x[2] = inside;
+            c->x[3] = after;
+        }
+    };
+    ::Ctx c{};
+    nx_catch_call(&c, Body::outer);
+    CHECK_EQ(c.x[0], 1u);
+    CHECK_EQ(c.x[1], 0u);
+    CHECK_EQ(c.x[2], 1u);
+    CHECK_EQ(c.x[3], 0u);
+    CHECK_EQ(nxrt::eh::catch_frame_depth(), 0u);
+}
+
+#ifndef _WIN32
+NXTEST(posix_termination_exits_with_the_runtime_status) {
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (!child) {
+        nxrt::eh::set_terminate_handler(nullptr);
+        ::Ctx c{};
+        nxrt::eh::terminate_process(&c, "synthetic termination status");
+        _exit(99);
+    }
+    int status = 0;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    REQUIRE(WIFEXITED(status));
+    CHECK_EQ(WEXITSTATUS(status), nxrt::eh::kTerminateExitCode);
+}
+#endif
+
 NXTEST(unwind_hle_registration) {
     reset_world();
     nxrt::eh::register_unwind_hle();
@@ -520,17 +629,20 @@ NXTEST(older_libcxxabi_layout_is_detected_and_used) {
     reset_world();
     REQUIRE(register_module());
     // typeinfos with real kinds so that detection can tell the layouts apart
-    static void* vt_class[8];
+    GuestFixture fixture;
+    REQUIRE(fixture.base);
+    auto* exc_mem = reinterpret_cast<unsigned char*>(fixture.base);
+    const uint64_t vt_class = fixture.base + 0x200;
     nxrt::eh::TypeinfoVtables v;
-    v.klass = reinterpret_cast<uint64_t>(vt_class);
+    v.klass = vt_class;
     nxrt::eh::set_typeinfo_vtables(v);
-    static Ti ti_real = {vt_class + 2, "1A"};            // same name as the module's catch type A (g_ti_a), a real class typeinfo
+    auto* ti_real = reinterpret_cast<Ti*>(fixture.base + 0x100);
+    *ti_real = {reinterpret_cast<void*>(vt_class + 16), "1A"};
     // the SDK-style header: no reserve word, so exceptionType is at ue-0x58, adjustedPtr at ue-0x10; ue-0x50 holds something else
-    alignas(16) static unsigned char exc_mem[0x100];
-    std::memset(exc_mem, 0, sizeof exc_mem);
+    std::memset(exc_mem, 0, 0x100);
     const uint64_t hdr = reinterpret_cast<uint64_t>(exc_mem);
     const uint64_t ue = hdr + 0x60;
-    put(ue - 0x58, reinterpret_cast<uint64_t>(&ti_real));
+    put(ue - 0x58, reinterpret_cast<uint64_t>(ti_real));
     put(ue - 0x50, 0x12345);                              // the destructor slot of the older layout: not a typeinfo
     put(ue, 0x434C4E47432B2B00ull);
     struct Body {
@@ -540,13 +652,13 @@ NXTEST(older_libcxxabi_layout_is_detected_and_used) {
             put(entry_sp - 8, 0);
             c->x[31] = entry_sp - 32;
             c->x[30] = B + 0x144;
-            c->x[0] = reinterpret_cast<uint64_t>(exc_mem) + 0x60;
             nxrt::eh::unwind_raise_exception(c);
             g_seen.x0 = 0xbad;
         }
     };
     ::Ctx c{};
     c.x[31] = stack_top();
+    c.x[0] = ue;
     nx_catch_call(&c, Body::run);
     CHECK_EQ(g_seen.handler_runs, 1);
     CHECK_EQ(g_seen.x1, 1u);
@@ -563,28 +675,34 @@ NXTEST(older_libcxxabi_layout_is_detected_and_used) {
 NXTEST(uncaught_report_calls_what_of_std_exception_types) {
     reset_world();
     REQUIRE(register_module());
-    static void* vt_class[8];
-    static void* vt_si[8];
+    GuestFixture fixture;
+    REQUIRE(fixture.base);
+    const uint64_t vt_class = fixture.base + 0x200;
+    const uint64_t vt_si = fixture.base + 0x280;
     nxrt::eh::TypeinfoVtables v;
-    v.klass = reinterpret_cast<uint64_t>(vt_class);
-    v.si_class = reinterpret_cast<uint64_t>(vt_si);
+    v.klass = vt_class;
+    v.si_class = vt_si;
     nxrt::eh::set_typeinfo_vtables(v);
     struct TiSi { const void* vptr; const char* name; const void* base; };
-    static Ti ti_exception = {vt_class + 2, "St9exception"};
-    static TiSi ti_mine = {vt_si + 2, "N4game5ErrorE", &ti_exception};
+    auto* ti_exception = reinterpret_cast<Ti*>(fixture.base + 0x140);
+    *ti_exception = {reinterpret_cast<void*>(vt_class + 16), "St9exception"};
+    auto* ti_mine = reinterpret_cast<TiSi*>(fixture.base + 0x100);
+    *ti_mine = {reinterpret_cast<void*>(vt_si + 16), "N4game5ErrorE", ti_exception};
     // the thrown object: a vptr to a three-slot vtable whose third slot (what) is a lifted function returning a string
-    static const char what_text[] = "out of cheese";
+    static uint64_t what_text = 0;
+    what_text = fixture.base + 0x400;
+    std::strcpy(reinterpret_cast<char*>(what_text), "out of cheese");
     static int what_calls = 0;
     what_calls = 0;
     const uint64_t what_addr = 0x7240000100ull;
-    fn_register(what_addr, [](::Ctx* c) { what_calls++; c->x[0] = reinterpret_cast<uint64_t>(what_text); });
-    static uint64_t vtable[3];
+    fn_register(what_addr, [](::Ctx* c) { what_calls++; c->x[0] = what_text; });
+    auto* vtable = reinterpret_cast<uint64_t*>(fixture.base + 0x380);
     vtable[2] = what_addr;
-    alignas(16) static unsigned char exc_mem[0x100];
-    std::memset(exc_mem, 0, sizeof exc_mem);
+    auto* exc_mem = reinterpret_cast<unsigned char*>(fixture.base);
+    std::memset(exc_mem, 0, 0x100);
     const uint64_t hdr = reinterpret_cast<uint64_t>(exc_mem);
     const uint64_t ue = hdr + 0x60, obj = hdr + 0x80;
-    put(ue - 0x50, reinterpret_cast<uint64_t>(&ti_mine));
+    put(ue - 0x50, reinterpret_cast<uint64_t>(ti_mine));
     put(ue, 0x434C4E47432B2B00ull);
     put(obj, reinterpret_cast<uint64_t>(vtable));         // the object's vptr
     ::Ctx c{};

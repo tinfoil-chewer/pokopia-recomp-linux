@@ -32,6 +32,16 @@ pwsh -File tools\shaders\smo\build.ps1                              # clang-cl +
 Needs .NET SDK 10, the Vulkan SDK (`spirv-val`, `glslang`; the oracle defaults to `C:\VulkanSDK\1.4.363.0\Bin`) and the
 project venv (`tools\.venv`) for the scripts.
 
+When serializing Linux builds with `flock`, disable build servers for that
+invocation (`DOTNET_CLI_USE_MSBUILD_SERVER=0`, `MSBUILDDISABLENODEREUSE=1`) and
+pass `-nodeReuse:false -p:UseSharedCompilation=false` to `dotnet build`.
+Verify that job-owned processes released the lock descriptor after the build.
+Idle MSBuild/compiler servers can otherwise retain it after the visible build
+has finished. Cleanup must target freshly verified job-owned processes or
+demonstrably isolated servers: a same-SDK `dotnet build-server shutdown` can
+affect unrelated same-user builds and is not job-scoped.
+Use process-scoped settings, not shared developer configuration.
+
 ## Use
 
 Input is a folder of extracted blocks in Wonder's layout: `manifest.tsv` (columns `id stage code_off code_size ctrl_off
@@ -58,7 +68,24 @@ Stand-in corpus to translator input: `scripts\dksh_to_corpus.py <dksh dir> --out
 - Stage comes from the SPH (vertex, tessellation, geometry, pixel); compute also from control +0x714 = 5, so DKSH-derived blocks work.
 - `spirv-val` target defaults to `vulkan1.3`; the executable is found through `VULKAN_SDK` or `PATH`.
 - Extra post-pass: `OpCapability MultiViewport` when a module decorates `ViewportIndex` without a capability (`docs/debug/001.md`).
+- Vulkan SPIR-V declares `Float64`, `ImageGatherExtended` and `DrawParameters` when emitting a double type, an extended gather offset array or a corresponding draw built-in. A desktop host profile alone does not require the device to enable them. Existing loose or packed caches must be retranslated to get this change.
+- Subgroup-independent modules need no subgroup capability. Subgroup built-ins and instructions request their own capability; in particular a relative up/down shuffle is not the same capability as indexed/XOR shuffle. Capabilities alone do not describe the guest warp width.
 - Sources are staged into `third_party\` so `refs\` stays read-only.
+
+### Offline Vulkan capability census
+
+`scripts/audit_spirv.cpp` counts validated single-entry-point harness modules, not game draws. It prints aggregate stage, type, capability, extension, execution-mode, subgroup, descriptor, storage format, declared block size and selected active built-in counts. Each module counts at most once per tag. Descriptor totals include declared arrays and the support UBO; uniform sizes are declarations, not measurements of runtime reads. Missing tags have a count of zero. Binding collisions are within one module, not across a linked pipeline.
+
+```sh
+c++ -std=c++20 -O2 tools/shaders/scripts/audit_spirv.cpp -lspirv-cross-core -o work/audit_spirv
+work/audit_spirv /private/validated-modules
+```
+
+Requires the SPIRV-Cross development headers and core library. For resumable batches, pass `-` and feed one validated `.spv` path per line on stdin; the resulting counts are additive for disjoint lists. Keep paths, `results.tsv` and binaries private. A missing SPIR-V interlock declaration is not evidence that the guest never required ordering: the offline accessor disables native interlock. Likewise, a subgroup instruction without an explicit size can still rely on the guest warp width of 32.
+
+On a **confirmed fixed 64-lane device**, translate into a **separate cache** with `--subgroup-size 64` (single or batch). This enables Ryujinx's existing 32-lane guest warp lowering: read the calling half's ballot word, mask the guest lane ID, and shuffle within that half. It does not enable subgroup operations on an unsupported shader stage, set a Vulkan pipeline subgroup size, or emulate 32 lanes on a 4- or 8-lane device. The default is still 32. Do not mix the two target caches: the guest code hashes do not encode the host width.
+
+An explicit batch size starts a fresh directory with `subgroup_size.txt` (`32` or `64`, ASCII, newline). Keep this file beside `results.tsv`, **inside** the cache directory; `NXSPACK1` remains a separate sibling file. A declaration records the translator target, not pack completeness, device support or a successful draw. Batch and single SPIR-V output refuse a conflicting marker. Untagged desktop batches remain untagged by default. Never add a marker by hand to a mixed cache or an old pack. Stage shards separately with the same explicit width, check the markers before combining, and do not write into a cache concurrently with another translator or an active renderer.
 
 ## Stand-in corpus
 

@@ -6,13 +6,15 @@
 //   * block-linear (Tegra X1 layout) is untiled with tegra::untile into a tight linear buffer; pitch-linear rows are copied
 //     into tight rows. Either way the result is the image, levels back to back, inside a level all layers, inside a layer
 //     the z slices, then rows of row_blocks blocks.
-//   * BCn (BC1..BC7, BC6H, BC4/5) blocks are passed through unchanged.
+//   * BCn blocks are passed through when supported. The Android portable provider can decode unsupported BCn to
+//     RGBA8 (BC1/2/3/7, retaining sRGB) or RGBA32F (BC4/5 including SNORM, and BC6H including signed HDR).
 //   * ASTC is kept when caps.astc, otherwise transcoded to BC7 once (caps.bc7_transcode; the result is cached on disk, keyed
 //     by a hash of the source bytes), otherwise decoded to RGBA8.
-//   * The disk cache entry decides the output format: BC7 as the runtime writes it, or RGBA8 / BC5 entries made by the setup tool
+//   * With the desktop BC7 encoder, the disk cache entry decides the output format: BC7 as the runtime writes it, or RGBA8 / BC5 entries made by the setup tool
 //     (cache_entry_format; docs/S4f.md "Texture cache entries").
 //   * Output sizes: BC7 levels are rounded up to whole 4x4 blocks, i.e. (w+3)/4 * (h+3)/4 * 16 bytes per layer and slice.
 #pragma once
+#include "nvn_texture_codec.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +30,7 @@ namespace nxrt::nvn::be {
 struct TexCaps {
     bool bc = true;              // the GPU samples BCn; BCn data is passed through
     bool astc = false;           // the GPU samples ASTC; ASTC data is kept
-    bool bc7_transcode = true;   // when astc is false: transcode ASTC to BC7 (else decode it to RGBA8)
+    bool bc7_transcode = kTextureBc7Encoder;   // otherwise decode ASTC to RGBA8
     VkFormat image_format = VK_FORMAT_UNDEFINED;   // the format of the image the data goes into, when it exists already: the data comes out in it
     bool cache_only = false;     // background preparation: an ASTC texture without a disk cache entry fails quietly (error "no cache entry") instead of being transcoded
     bool upgrade = false;        // [gfx] astc_quality = high: a texture without an entry of the high preset hands its source to the background upgrade (nvn_texup.h)
@@ -48,7 +50,7 @@ struct PreparedTexture {
     uint32_t levels = 0, layers = 0;
     uint32_t block_w = 1, block_h = 1;   // texels per block of the output format
     uint32_t block_bytes = 0;            // bytes per block (texel bytes for uncompressed formats)
-    bool transcoded = false;             // ASTC was transcoded to BC7 or decoded to RGBA8 (the data is not the source encoding)
+    bool transcoded = false;             // data was converted from the source compression (ASTC or portable BCn decode)
     bool from_cache = false;             // the data came from the BC7 disk cache
     bool provisional = false;            // a quick stand-in (TexCaps::provisional): replaced when the background job has the real data
     std::vector<PreparedLevel> level;

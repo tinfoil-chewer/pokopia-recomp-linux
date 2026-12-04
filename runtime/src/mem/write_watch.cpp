@@ -345,7 +345,7 @@ Gauges g_gauges;
 Region* region_create(uint64_t addr, uint64_t size) {
     if (!size || !heap_exists()) return nullptr;
     const uint64_t start = addr & ~(kPage - 1), end = (addr + size + kPage - 1) & ~(kPage - 1);
-    if (start < kHeapBase || end > kHeapBase + heap_reserved()) return nullptr;
+    if (start < layout().heap_base || end > layout().heap_base + heap_reserved()) return nullptr;
     auto r = std::make_unique<Region>();
     r->base = start;
     r->npages = (end - start) / kPage;
@@ -379,7 +379,7 @@ Region* region_create(uint64_t addr, uint64_t size) {
     std::vector<std::pair<uint64_t, uint64_t>> views;
     heap_alias_ranges(views);
     for (const auto& v : views) {
-        const uint64_t lo = std::max(start, kHeapBase + v.first), hi = std::min(end, kHeapBase + v.first + v.second);
+        const uint64_t lo = std::max(start, layout().heap_base + v.first), hi = std::min(end, layout().heap_base + v.first + v.second);
         if (lo < hi) set_bits(r->ban.get(), (lo - start) / kPage, (hi - lo) / kPage, true);
     }
     return r.release();
@@ -594,7 +594,7 @@ void forget(uint64_t addr, uint64_t size, bool ban) {
     });
 }
 
-void ban_section(uint64_t offset, uint64_t size) { forget(kHeapBase + offset, size, true); }
+void ban_section(uint64_t offset, uint64_t size) { forget(layout().heap_base + offset, size, true); }
 
 uint64_t faults() { return g_faults.load(std::memory_order_relaxed); }
 uint64_t fault_waits() { return g_waits.load(std::memory_order_relaxed); }

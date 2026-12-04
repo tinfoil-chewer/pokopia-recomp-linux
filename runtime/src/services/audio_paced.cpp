@@ -43,7 +43,10 @@ public:
     uint32_t write(const int16_t*, uint32_t frames) override {
         std::lock_guard<std::mutex> lk(mu_);
         frames_written_ += frames;
-        if (!opened_ || rate_ == 0) return 0;
+        if (!opened_ || !active_ || rate_ == 0) {
+            frames_dropped_ += frames;
+            return 0;
+        }
         advance();
         const double cap = rate_ * kCapacitySeconds;
         const double room = std::max(0.0, cap - (written_ - played_));
@@ -68,6 +71,13 @@ public:
     }
 
     bool has_device_clock() const override { return true; }
+    bool available() const override { std::lock_guard<std::mutex> lk(mu_); return opened_; }
+    void set_active(bool active) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        advance();
+        active_ = active;
+        last_ = Clock::now();
+    }
     const char* name() const override { return "paced"; }
 
     SinkStats stats() override {
@@ -92,7 +102,7 @@ private:
     // Moves the play position to now (mu_ held). A queue that empties is an underrun until the next write. The lowest level is sampled
     // by every call, so it is the level just before a refill when the renderer polls the queue each frame.
     void advance() {
-        if (!running_) return;
+        if (!running_ || !active_) return;
         const auto now = Clock::now();
         const double dt = std::chrono::duration<double>(now - last_).count();
         last_ = now;
@@ -112,10 +122,10 @@ private:
         }
     }
 
-    std::mutex mu_;
+    mutable std::mutex mu_;
     double skew_;
     uint32_t rate_ = 0, channels_ = 0;
-    bool opened_ = false, running_ = false, starved_ = false;
+    bool opened_ = false, running_ = false, starved_ = false, active_ = true;
     double written_ = 0.0, played_ = 0.0, peak_ = 0.0, low_ = -1.0;
     Clock::time_point last_{}, t_first_{};
     uint64_t frames_written_ = 0, frames_accepted_ = 0, frames_dropped_ = 0, underruns_ = 0;

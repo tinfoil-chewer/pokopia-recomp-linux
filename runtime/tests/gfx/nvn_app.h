@@ -6,9 +6,16 @@
 // buffers. Scene tests build on it (tests/gfx/test_nvn_scene_*.cpp). Nothing here is game data: shaders and textures of the real
 // game are read at run time from work/ (shader_cache/corpus_code and survey/textures), never committed.
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#include <limits>
+#endif
 
 #include <cstdint>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -65,23 +72,40 @@ inline bool real_data_available() {
     return a.good() && b.good();
 }
 
-// Host memory for pools: a pagefile-backed section viewed twice, like the runtime's heap (the back end imports the second view).
+// Windows section storage; POSIX anonymous mappings exercise the untracked shadow-copy path.
 struct HostMem {
+#ifdef _WIN32
     HANDLE section = nullptr;
+#endif
     uint8_t* view = nullptr;
     size_t size = 0;
     bool alloc(size_t n) {
+#ifdef _WIN32
         size = (n + 0xfff) & ~size_t(0xfff);
         section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, static_cast<DWORD>(static_cast<uint64_t>(size) >> 32), static_cast<DWORD>(size), nullptr);
         if (!section) return false;
         view = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size));
         return view != nullptr;
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        if (page <= 0 || !n || n > std::numeric_limits<size_t>::max() - static_cast<size_t>(page) + 1) return false;
+        size = (n + static_cast<size_t>(page) - 1) & ~(static_cast<size_t>(page) - 1);
+        void* mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapping == MAP_FAILED) return false;
+        view = static_cast<uint8_t*>(mapping);
+        return true;
+#endif
     }
     void release() {
+#ifdef _WIN32
         if (view) UnmapViewOfFile(view);
         if (section) CloseHandle(section);
         view = nullptr;
         section = nullptr;
+#else
+        if (view && munmap(view, size) != 0) NXLOG_E("nvn.test", "releasing synthetic host pool mapping failed");
+        view = nullptr;
+#endif
     }
 };
 
@@ -110,6 +134,8 @@ struct Tex {
 
 struct AppOpts {
     uint32_t width = 256, height = 256;
+    bool headless = true;
+    bool validation = true;
     bool upper_left = true;     // nvnDeviceSetWindowOriginMode
     bool depth_zero = true;     // nvnDeviceSetDepthMode NEAR_IS_ZERO
     int window_textures = 2;
@@ -144,8 +170,8 @@ public:
         width = o.width;
         height = o.height;
         nxrt::gfx::DeviceDesc dd;
-        dd.validation = 1;
-        dd.headless = 1;
+        dd.validation = o.validation ? 1 : 0;
+        dd.headless = o.headless ? 1 : 0;
         std::string err;
         dev = nxrt::gfx::Device::create(dd, &err);
         if (!dev) { error = "device: " + err; return false; }
@@ -160,6 +186,7 @@ public:
         bd.renderer = rend.get();
         bd.register_entry_points = o.register_entry_points;
         if (!nxrt::nvn::install_backend(bd)) { error = "install_backend failed"; return false; }
+        if (!o.headless && !nxrt::nvn::backend_can_present()) { error = "NVN present pass/swapchain unavailable"; return false; }
         device = std::make_unique<NVNdevice>();
         std::memset(device.get(), 0, sizeof(NVNdevice));
         // the function table is needed before the device exists: the bootstrap loader answers nvnDeviceGetProcAddress for any device
@@ -339,9 +366,18 @@ public:
 
     // ---- recording ---------------------------------------------------------------------------------------------------------
     struct CmdBuf {
+        App* owner = nullptr;
         std::unique_ptr<NVNcommandBuffer> obj;
         size_t cmd_off = 0, cmd_size = 0;
+        ~CmdBuf() { if (owner) owner->release_cmdbuf(*this); }
     };
+    std::vector<CmdBuf*> command_buffers;
+    std::vector<NVNcommandHandle> command_handles;
+    void release_cmdbuf(CmdBuf& command) {
+        api.nvnCommandBufferFinalize(command.obj.get());
+        std::erase(command_buffers, &command);
+        command.owner = nullptr;
+    }
     std::unique_ptr<CmdBuf> make_cmdbuf() {
         auto c = std::make_unique<CmdBuf>();
         c->obj = std::make_unique<NVNcommandBuffer>();
@@ -351,11 +387,14 @@ public:
         c->cmd_off = pool_cmd->take(c->cmd_size, 256);
         api.nvnCommandBufferAddCommandMemory(c->obj.get(), pool_cmd->obj.get(), static_cast<ptrdiff_t>(c->cmd_off), c->cmd_size);
         api.nvnCommandBufferAddControlMemory(c->obj.get(), control_mem.data(), control_mem.size());
+        c->owner = this;
+        command_buffers.push_back(c.get());
         return c;
     }
     NVNcommandHandle end_and_submit(CmdBuf& c) {
         const NVNcommandHandle h = api.nvnCommandBufferEndRecording(c.obj.get());
         api.nvnQueueSubmitCommands(queue.get(), 1, &h);
+        if (h) command_handles.push_back(h);
         return h;
     }
     void finish() { api.nvnQueueFinish(queue.get()); }
@@ -366,12 +405,15 @@ public:
         api.nvnWindowAcquireTexture(window.get(), sync.get(), &idx);
         return idx;
     }
-    // Presents window texture `idx` and returns what the renderer showed (the headless frame, RGBA8, width x height).
+    // Validate capture against the renderer extent, which a native surface can clamp independently of guest textures.
     bool present_and_capture(int idx, std::vector<uint8_t>* px) {
         uint32_t w = 0, h = 0;
         rend->capture_next_frame(px, &w, &h);
         api.nvnQueuePresentTexture(queue.get(), window.get(), idx);
-        return w == width && h == height && !px->empty();
+        // Present may enqueue work; keep capture pointers alive until that work completes.
+        finish();
+        const auto extent = rend->extent();
+        return w == extent.width && h == extent.height && !px->empty();
     }
 
     nxrt::gfx::ValidationStats validation() const { return dev->validation_stats(); }
@@ -379,10 +421,21 @@ public:
     void shutdown() {
         if (!dev) return;
         if (queue && ok) api.nvnQueueFinish(queue.get());
+        while (!command_buffers.empty()) release_cmdbuf(*command_buffers.back());
+        for (auto handle : command_handles) api.nvnDeviceFinalizeCommandHandle(device.get(), handle);
+        command_handles.clear();
+        if (window) api.nvnWindowFinalize(window.get());
+        if (tex_pool) api.nvnTexturePoolFinalize(tex_pool.get());
+        if (smp_pool) api.nvnSamplerPoolFinalize(smp_pool.get());
+        for (const auto& texture : window_textures) api.nvnTextureFinalize(texture->obj.get());
+        if (sync) api.nvnSyncFinalize(sync.get());
+        for (auto* pool : {pool_main.get(), pool_cmd.get(), pool_desc.get()})
+            if (pool) api.nvnMemoryPoolFinalize(pool->obj.get());
+        if (queue) api.nvnQueueFinalize(queue.get());
+        if (device) api.nvnDeviceFinalize(device.get());
         nxrt::nvn::shutdown_backend();
         rend.reset();
         dev.reset();
-        for (Tex*& t : std::vector<Tex*>{}) (void)t;
         window_textures.clear();
         for (auto* p : {pool_main.get(), pool_cmd.get(), pool_desc.get()})
             if (p) p->mem.release();

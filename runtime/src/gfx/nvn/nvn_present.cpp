@@ -60,6 +60,7 @@ bool shot_wanted(int64_t n) {
 }  // namespace
 
 void present_on_render_thread(Window* w, int index, bool again) {
+    if (queue_error() != NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR) return;
     NXFT("present");
     nxrt::HitchTimer ht_present(nxrt::kHpRenderPresent);
     CaptureEnd capture_end;

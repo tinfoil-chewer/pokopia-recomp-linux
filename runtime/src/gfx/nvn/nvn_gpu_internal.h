@@ -36,20 +36,19 @@ VkDevice vkdev();
 
 struct Counters {
     std::atomic<uint64_t> submits{0}, lists_replayed{0}, draws{0}, draws_skipped{0}, dispatches{0}, clears{0}, copies{0}, presents{0};
+    std::atomic<uint64_t> dispatches_skipped{0};
     std::atomic<uint64_t> passes{0}, pass_breaks{0}, pipelines_created{0}, pipeline_cache_hits{0}, descriptor_sets{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0};
 };
 Counters& counters();
 Counters* counters_if();   // null before the GPU is up
-// An operation the back end does not implement was skipped: logged the first time per name, counted for the report.
-void note_unsupported(const char* what);
 std::string unsupported_report();
 
 // Runs fn on the render thread and waits for it. From the render thread itself it just calls fn.
 void run_on_render_thread(const std::function<void()>& fn);
 // Test and one-shot hook: runs fn(Frame&) on the render thread with a fresh command buffer, submits it and waits for the GPU.
-// Returns the serial of the submission.
+// Returns the completed submission's serial, or 0 on failure.
 uint64_t run_frame_sync(const std::function<void(struct Frame&)>& fn);
 // Brings the Vulkan layer up on a device without touching the NVN entry points (tests of nvn_gpu_*.cpp).
 bool init_for_test(gfx::Device& dev, gfx::Renderer* renderer = nullptr);
@@ -148,12 +147,28 @@ void mirror_destroy(PoolGpu* p);
 // ---- shadow copies (nvn_gpu_pool.cpp): pools the driver cannot import ([nvn] pool_import) -------------------------------------
 // Render thread, after recording and before vkQueueSubmit2: copies in the pages the submission uses that the CPU changed, and records
 // the barrier that makes the submission's results readable by the host.
-// The game's shaders come from NVIDIA's 32-wide warps: shuffles, ballots and votes assume 32 invocations per subgroup. For a stage of a
-// game pipeline: a VkPipelineShaderStageRequiredSubgroupSizeCreateInfo asking for 32 (static, shareable) when the GPU's subgroups are not
-// 32 wide and it can be asked for that stage (AMD runs 64 wide by default); null otherwise (NVIDIA, or a stage that cannot ask).
-const void* subgroup32_info(VkShaderStageFlagBits stage);
+// Specialized caches select their declared 32/64 width for supported stages.
+// Android refuses subgroup-dependent modules without a compatible declaration.
+// Unmarked PC caches retain the upstream best-effort 32 policy.
+const void* shader_subgroup_info(VkShaderStageFlagBits stage);
 // [nvn] skip_fs_cycle (nvn_replay.cpp): the current phase (0 = none skipped, -1 = off); mid: in the middle of the phase.
 int skip_cycle_phase(bool* mid);
+
+// Recording a new write must not erase the older GPU result a CPU copy still has to wait for.
+struct ShadowWriteDependency {
+    uint64_t latest = 0, previous = 0;
+    void note(uint64_t serial) {
+        if (latest != serial) { previous = latest; latest = serial; }
+    }
+    uint64_t before(uint64_t serial) const {
+        if (latest && latest < serial) return latest;
+        return previous < serial ? previous : 0;
+    }
+    void retire(uint64_t done) {
+        if (latest <= done) latest = 0;
+        if (previous <= done) previous = 0;
+    }
+};
 
 void shadow_before_submit(VkCommandBuffer cb, uint64_t serial);
 // Any thread, from read_completed before a serial is published as done: writes back the results of the submissions done by then.
@@ -253,11 +268,12 @@ bool tex_is_depth(Texture* t);
 // Sampled image view for a binding (cached). Null when impossible (the caller binds the dummy view).
 VkImageView tex_sampled_view(Texture* t, const ViewRequest& req);
 // Single-level, single-layer (or all layers when layer_count > 1) view for use as an attachment.
-VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint32_t layer_count, VkFormat view_format);
+VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint32_t layer_count, VkFormat view_format, bool raw_format = false);
 // The format colour attachments of this texture are rendered through (integer 32-bit formats as their float alias).
-VkFormat tex_attachment_format(Texture* t, VkFormat view_format);
+VkFormat tex_attachment_format(Texture* t, VkFormat view_format, bool raw_format = false);
 // The image can be bound as a storage image (created with NVN_TEXTURE_FLAGS_IMAGE).
 bool tex_has_storage(Texture* t);
+bool tex_has_input_attachment(Texture* t);
 VkFormat tex_storage_format(Texture* t, VkFormat requested);   // the view format a storage binding uses: the UNORM partner of an sRGB image
 // The layout a texture is sampled in: SHADER_READ_ONLY_OPTIMAL, or DEPTH_STENCIL_READ_ONLY_OPTIMAL for depth and stencil formats (so
 // the same layout serves a depth texture that is also the read-only depth attachment of the pass).
@@ -300,7 +316,10 @@ int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as 
 void tex_destroy(TexGpu* g);      // render thread
 void tex_shutdown();              // frees samplers and dummy resources (device idle)
 // Image formats chosen: bool descriptor for tests and logs
-struct TexStats { uint64_t images = 0, uploads = 0, upload_bytes = 0, transcodes = 0, failed = 0; };
+struct TexStats {
+    uint64_t images = 0, uploads = 0, upload_bytes = 0, transcodes = 0, failed = 0;
+    gfx::DecodedTextureMemory decoded_memory;
+};
 TexStats tex_stats();
 
 // ---- replay (nvn_replay.cpp) ----------------------------------------------------------------------------------------------

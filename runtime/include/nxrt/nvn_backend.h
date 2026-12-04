@@ -33,6 +33,14 @@ struct BackendDesc {
 bool install_backend(const BackendDesc& desc);   // idempotent per process: a second call with another device fails
 void shutdown_backend();                         // waits for the GPU, destroys every Vulkan object of the back end
 bool backend_installed();
+// Call while owning the backend lifetime, after honoring the platform's surface generation.
+// Requires a live swapchain and initialized production present pass; not game/shader compatibility.
+bool backend_can_present();
+// Non-guest control worker only, owning backend lifetime: first suspend/acknowledge all
+// guests and stop every other submit/re-present producer. Drains earlier queued/GPU work
+// and runs the surface transition on the production render worker. Does not resume guests.
+bool backend_surface_control(const std::function<bool(gfx::Renderer&, std::string&)>& transition,
+                             std::string& error);
 // Writes the on-disk caches (the pipeline cache) now. For the paths that end the process without shutting the back end down (window closed).
 void backend_flush_caches();
 // Shows the game's last frame again (with the overlay on top) when the game has not presented for 50 ms and no present is queued. For while
@@ -72,6 +80,8 @@ struct BackendStats {
     uint64_t textures_created = 0, texture_uploads = 0, texture_upload_bytes = 0, bc7_transcodes = 0, textures_failed = 0;
     uint64_t pools_imported = 0, unresolved_addresses = 0, missing_handles = 0, unsupported_ops = 0;
     uint64_t submit_replay_ns = 0;
+    uint64_t device_refused_shaders = 0;  // unique keys left unlinked by emulator diagnostic policy, not cache misses
+    uint64_t dispatches_skipped = 0;      // no usable compute stage, including diagnostic device refusal
 };
 BackendStats backend_stats();
 // Operations that were skipped because they are not implemented, with how often (for the log and docs/S4d.md).

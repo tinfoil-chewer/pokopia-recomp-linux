@@ -4,7 +4,10 @@
 // Common/RingLifo.cs, Common/AtomicStorage.cs, Npad/*.cs; MIT) and were cross-checked against ScarletNX
 // src/nx/hle/services/hid_layout.h (GPL-3.0-or-later, Eden layout). Where the two disagree, the Ryujinx value is used and the
 // disagreement is written next to the constant. Switchbrew "HID services" is the reference for the field meanings.
+// Android npad integration additionally verifies the common-state/ring, style, assignment, entry stride and npad base ABI against
+// public libnx nx/include/switch/services/hid.h (HidNpadCommonState/AtomicStorage/Lifo, HidNpadInternalState, HidSharedMemory).
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace nxrt::services {
@@ -143,6 +146,8 @@ struct Ring {
 };
 
 static_assert(sizeof(NpadCommonState) == 0x28, "NpadCommonState");
+static_assert(offsetof(NpadCommonState, buttons) == 0x8 && offsetof(NpadCommonState, lx) == 0x10 &&
+              offsetof(NpadCommonState, attributes) == 0x20, "libnx common npad field offsets");
 static_assert(sizeof(SixAxisState) == 0x60, "SixAxisState");
 static_assert(sizeof(TouchState) == 0x28, "TouchState");
 static_assert(sizeof(TouchScreenState) == 0x290, "TouchScreenState");
@@ -150,6 +155,8 @@ static_assert(sizeof(MouseState) == 0x28, "MouseState");
 static_assert(sizeof(KeyboardState) == 0x30, "KeyboardState");
 static_assert(sizeof(DebugPadState) == 0x20, "DebugPadState");
 static_assert(sizeof(Ring<NpadCommonState>) == 0x350, "npad lifo");
+static_assert(offsetof(Ring<NpadCommonState>, entries) == 0x20 &&
+              sizeof(Ring<NpadCommonState>::Entry) == 0x30, "libnx npad atomic-storage ABI");
 static_assert(sizeof(Ring<SixAxisState>) == 0x708, "six-axis lifo");
 static_assert(sizeof(Ring<TouchScreenState>) == 0x2C38, "touch lifo");
 static_assert(sizeof(Ring<MouseState>) == 0x350, "mouse lifo");

@@ -16,34 +16,15 @@
 #include "nxrt/services.h"
 #include "services_internal.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
 
 namespace nxrt::services {
 
-namespace {
-std::mutex g_mu;
-std::set<std::string>& names() {
-    static std::set<std::string> s;
-    return s;
-}
-}  // namespace
-
-void add(const std::string& name, ipc::ServiceFactory f) {
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        names().insert(name);
-    }
-    ipc::register_service(name, std::move(f));
-}
-
-std::shared_ptr<ipc::Service> make_iface(const char* name, const std::function<void(ipc::Service&)>& setup) {
-    auto s = std::make_shared<ipc::Service>(name);
-    setup(*s);
-    return s;
-}
-
+#ifdef _WIN32
 void register_all() {
     register_fs();
     register_settings();
@@ -76,11 +57,7 @@ void reset_all() {
     vi_nv_reset();
     profile_reload();
 }
-
-std::vector<std::string> registered_names() {
-    std::lock_guard<std::mutex> lk(g_mu);
-    return std::vector<std::string>(names().begin(), names().end());
-}
+#endif
 
 // ---- ServiceEvent --------------------------------------------------------------------------------------------------------------
 
@@ -104,14 +81,19 @@ bool ServiceEvent::signaled() const { return st_->signaled; }
 
 // ---- ServiceSharedMemory ---------------------------------------------------------------------------------------------------------
 
-ServiceSharedMemory::ServiceSharedMemory(uint64_t size, const char* name) {
+ServiceSharedMemory::ServiceSharedMemory(uint64_t size, const char* name, uint32_t remote_perm) {
     const uint64_t rounded = (size + mem::kPage - 1) & ~(mem::kPage - 1);
+#ifdef _WIN32
     const uint64_t host = mem::alloc_kernel(rounded);
+#else
+    const uint64_t host = mem::shared_create(rounded);
+#endif
     if (!host) {
-        NXLOG_E("services", "shared memory '%s' (%llu bytes): kernel region exhausted", name, static_cast<unsigned long long>(size));
+        NXLOG_E("services", "shared memory '%s' (%llu bytes): backing allocation failed", name, static_cast<unsigned long long>(size));
         return;
     }
     obj_ = std::make_shared<kernel::KSharedMemory>();
+    obj_->remote_perm = remote_perm;
     obj_->size = rounded;
     obj_->host = host;
     obj_->name = name;
@@ -183,6 +165,7 @@ int parse_region(const std::string& s, int def) {
 }
 
 // The Windows display language as the closest Switch language, or false when Windows uses a language the Switch has none for.
+#ifdef _WIN32
 bool windows_language(Language& out) {
     const LANGID id = GetUserDefaultUILanguage();
     const WORD sub = SUBLANGID(id);
@@ -208,6 +191,7 @@ bool windows_language(Language& out) {
     default: return false;
     }
 }
+#endif
 
 // A language the title supports: the wanted one, else its nearest sibling the title has (British for American English and so on), else
 // false.
@@ -236,6 +220,7 @@ bool supported_or_sibling(Language want, uint32_t mask, Language& out) {
 
 // The player's pick in the play-mode settings file ([tweaks] language of controls.ini, set from the launcher), or "" when there is none. Read
 // here with the plain ini reader so the language is known before the play-mode settings are loaded.
+#ifdef _WIN32
 std::string controls_language() {
     const std::string rel = config_get_str("play", "controls", "controls.ini");
     char full[MAX_PATH];
@@ -244,6 +229,7 @@ std::string controls_language() {
     GetPrivateProfileStringA("tweaks", "language", "", buf, sizeof buf, full);
     return trim(buf);
 }
+#endif
 
 uint32_t parse_language_mask(const std::string& s, uint32_t def) {
     const std::string t = trim(s);
@@ -305,10 +291,19 @@ TitleProfile load_profile() {
     {
         std::string from = "[system] language";
         std::string want = trim(config_get_str("system", "language", ""));
+#ifdef _WIN32
         if (want.empty() || lower(want) == "auto") want = controls_language(), from = "controls.ini [tweaks] language";
+#endif
         Language l = Language::AmericanEnglish, pick;
         bool named = !want.empty() && lower(want) != "auto" && parse_language(want, l);
+#ifdef _WIN32
         if (!named) from = windows_language(l) ? "Windows" : "default";
+#else
+        if (!named) {
+            from = "title/default (POSIX host language detection unavailable)";
+            l = p.language;
+        }
+#endif
         if (supported_or_sibling(l, p.supported_languages, pick)) p.language = pick;
         else p.language = Language::AmericanEnglish;
         if (!named && !want.empty() && lower(want) != "auto") NXLOG_W("services", "language '%s' is not a language name; using %s", want.c_str(), from.c_str());
@@ -322,9 +317,18 @@ TitleProfile load_profile() {
     // frames, on a Legion Go S (featureJosh's fork) 50-57 -> 62-69 fps.
     {
         const std::string m = lower(config_get_str("am", "operation_mode", "auto"));
+#ifdef _WIN32
         p.docked = m == "auto" ? !host_is_steam_deck() : m != "handheld";
+#else
+        if (m != "auto") p.docked = m != "handheld";
+#endif
+#ifdef _WIN32
         NXLOG_I("am", "operation mode: %s ([am] operation_mode = %s%s)", p.docked ? "docked" : "handheld", m.c_str(),
                 m == "auto" ? (p.docked ? ", not a Steam Deck" : ", a Steam Deck") : "");
+#else
+        NXLOG_I("am", "operation mode: %s ([am] operation_mode = %s%s)", p.docked ? "docked" : "handheld", m.c_str(),
+                m == "auto" ? ", title/default; POSIX host mode detection unavailable" : "");
+#endif
     }
     p.user_nickname = config_get_str("account", "nickname", p.user_nickname.c_str());
     uint64_t hi, lo;
@@ -379,9 +383,14 @@ std::string romfs_dir() { return config_get_str("fs", "romfs", "game/romfs"); }
 std::string save_dir() {
     std::string d = config_get_str("fs", "save_dir", "");
     if (!d.empty()) return d;
+#ifdef _WIN32
     const char* appdata = std::getenv("APPDATA");
     const char* folder = game::info().save_folder;
     return std::string(appdata && *appdata ? appdata : ".") + "\\" + (folder && *folder ? folder : "nxrt") + "\\save";
+#else
+    NXLOG_E("services", "POSIX save directories require explicit [fs] save_dir; no implicit host folder access");
+    return {};
+#endif
 }
 
 }  // namespace nxrt::services

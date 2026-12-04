@@ -21,6 +21,7 @@
 #include "astc2bc7.h"
 #include "nvn_format.h"
 #include "nvn_texture_layout.h"
+#include "nvn_texture_memory.h"
 #include "nvn_texup.h"
 #include "tegra_tiling.h"
 
@@ -262,7 +263,7 @@ std::vector<LevelGeom> level_geometry(const TextureBuilderInfo& b, const TexLayo
     return g;
 }
 
-enum class Mode { Passthrough, Bc7, Rgba8, Bc5 };
+enum class Mode { Passthrough, Bc7, Rgba8, Bc5, BcnDecoded };
 
 // The output level table of a mode (offsets and sizes in PreparedTexture::data; all layers of a level together).
 void build_level_table(Mode mode, const std::vector<LevelGeom>& geo, uint32_t layers, PreparedTexture& out) {
@@ -287,8 +288,9 @@ void build_level_table(Mode mode, const std::vector<LevelGeom>& geo, uint32_t la
                 pl.offset = out.level.empty() ? 0 : out.level.back().offset + out.level.back().size;
                 break;
             case Mode::Rgba8:
+            case Mode::BcnDecoded:
                 pl.row_blocks = g.w;
-                layer_bytes = static_cast<uint64_t>(g.w) * g.h * 4 * g.d;
+                layer_bytes = static_cast<uint64_t>(g.w) * g.h * out.block_bytes * g.d;
                 pl.offset = out.level.empty() ? 0 : out.level.back().offset + out.level.back().size;
                 break;
         }
@@ -557,7 +559,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     // [gfx] astc_quality (nvn_texdata.h). The cache entries of a texture are looked up at the high preset first (high mode), then at the fast preset; the first
     // valid entry the image can take is used. upgrade_*: no entry at the high preset exists, so the texture goes to the background upgrade.
     const AstcQuality aq = astc_quality();
-    const bool uncompressed = fmt.astc && !caps.astc && aq == AstcQuality::Uncompressed;
+    const bool uncompressed = fmt.astc && !caps.astc && (aq == AstcQuality::Uncompressed || !kTextureBc7Encoder);
     const VkFormat bc7_format = fmt.srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
     bool upgrade_possible = false;
     uint64_t upgrade_key = 0;
@@ -604,7 +606,12 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
             }
         }
     } else if (fmt.bc) {
+#ifdef NXRT_PORTABLE_TEXTURE_CODEC
+        if (!caps.bc || (caps.image_format != VK_FORMAT_UNDEFINED && caps.image_format != fmt.vk))
+            mode = Mode::BcnDecoded;
+#else
         if (!caps.bc) return fail(std::string("BCn format ") + fmt.name + ", and the GPU does not sample BCn");
+#endif
     } else if (fmt.compressed) {
         return fail(std::string("compressed format ") + fmt.name + " is neither BCn nor ASTC");
     }
@@ -636,6 +643,16 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
             out.block_h = 1;
             out.block_bytes = 4;
             break;
+        case Mode::BcnDecoded:
+#ifdef NXRT_PORTABLE_TEXTURE_CODEC
+            out.format = portable_texture_format(fmt.vk);
+            if (out.format == VK_FORMAT_UNDEFINED) return fail("no portable BCn decoder for this format");
+            out.block_w = out.block_h = 1;
+            out.block_bytes = out.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : 4;
+            break;
+#else
+            return fail("portable BCn decoder is not built");
+#endif
     }
     out.transcoded = mode != Mode::Passthrough;
     out.levels = L.levels;
@@ -739,8 +756,31 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
         return true;
     }
 
+#ifdef NXRT_PORTABLE_TEXTURE_CODEC
+    if (mode == Mode::BcnDecoded) {
+        out.data.resize(static_cast<size_t>(out_total));
+        texture_memory::CpuWorkingOutput working(out.data.size());
+        for (size_t i = 0; i < geo.size(); ++i) {
+            const LevelGeom& g = geo[i];
+            const PreparedLevel& pl = out.level[i];
+            const uint64_t in_slice = g.slice / g.d;
+            const uint64_t out_slice = pl.size / L.layers / g.d;
+            for (uint32_t layer = 0; layer < L.layers; ++layer)
+                for (uint32_t z = 0; z < g.d; ++z) {
+                    if (!portable_decode_bc(fmt.vk, g.w, g.h,
+                            lin.data() + g.lin_off + uint64_t{layer} * g.slice + z * in_slice,
+                            static_cast<size_t>(in_slice),
+                            out.data.data() + pl.offset + (uint64_t{layer} * g.d + z) * out_slice,
+                            static_cast<size_t>(out_slice))) return fail("portable BCn decode failed");
+                }
+        }
+        return true;
+    }
+#endif
+
     // ---- transcode or decode, one 2D slice at a time (the library threads inside a slice) ------------------------------
     out.data.assign(static_cast<size_t>(out_total), 0);
+    texture_memory::CpuWorkingOutput working(mode == Mode::Rgba8 ? out.data.size() : 0);
     a2b_options opt{};
     opt.quality = provisional ? 0 : quality;
     opt.threads = caps.encode_threads;   // 0: all hardware threads

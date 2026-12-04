@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// A small Horizon kernel: result codes, kernel objects and the handle table, guest threads (one Win32 thread per guest thread,
+// A small Horizon kernel: result codes, kernel objects and the handle table, guest threads (one host thread per guest thread,
 // console core model), and the 19.2 MHz system tick. The SVC dispatcher lives in svc.h, IPC sessions in ipc.h.
 // Pattern from SuperMarioWonderRecomp runtime/src/kernel.cpp + kernel_state.h (MIT) and smo-recomp runtime/os/os_threads.c (GPL-3.0).
 #pragma once
@@ -8,6 +8,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <condition_variable>
+#endif
 
 #include "nxrt/abi.h"
 
@@ -55,7 +58,7 @@ struct KObject {
 };
 
 struct EventState {
-    bool signaled = false;
+    std::atomic<bool> signaled{false};
 };
 struct KEvent : KObject {                                  // readable and writable handles share `state`
     std::shared_ptr<EventState> state = std::make_shared<EventState>();
@@ -66,7 +69,8 @@ struct KEvent : KObject {                                  // readable and writa
 
 struct KSharedMemory : KObject {
     uint64_t size = 0;
-    uint64_t host = 0;           // backing memory (kernel region) the service writes to
+    uint64_t host = 0;           // server's backing/view pointer; POSIX keeps a stable coherent primary
+    uint32_t remote_perm = 3;   // POSIX guest-view permission ceiling (R or RW)
     std::string name;
     ObjType type() const override { return ObjType::SharedMemory; }
 };
@@ -95,9 +99,15 @@ struct KThread : KObject {
     uint64_t tp_block = 0;              // static TLS block (TPIDR_EL0 points here)
     uint64_t entry = 0, arg = 0, stack_top = 0;
     int prio = 44;                      // HOS priority 0 (highest) .. 63; applications use 28..59 (nn::os 0..31 = prio - 28)
+#ifndef _WIN32
+    std::atomic<int> inherited_prio{64}; // Guest mutex donation; native OS scheduling is unchanged.
+#endif
     int ideal_core = 0;                 // console core 0..2 the thread prefers (-1 none)
     uint64_t core_mask = 1;             // console cores the thread may run on (bit n = core n)
-    void* host_handle = nullptr;        // Win32 thread handle (owned by the thread object)
+#ifndef _WIN32
+    bool core_mask_requested = false;  // explicit affinity must be applied before entering guest code
+#endif
+    void* host_handle = nullptr;        // owned Win32 handle or private POSIX owned/borrowed thread state
     uint32_t host_tid = 0;
     bool started = false, cancel_sync = false;
     std::atomic<bool> exited{false};    // written under the kernel lock (thread_mark_exited), read under the thread-list lock and elsewhere
@@ -109,9 +119,23 @@ struct KThread : KObject {
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;
+#ifdef _WIN32
     void* cv_storage[1] = {nullptr};    // CONDITION_VARIABLE is pointer sized: this thread's own wake-up (kernel_sync.cpp)
+#else
+    std::condition_variable host_cv;
+    std::mutex host_wait_mutex;
+    std::atomic<uint64_t> host_wake_generation{0};
+#endif
     std::weak_ptr<KThread> self;
-    ~KThread() override;                // closes host_handle
+    int effective_priority() const {
+#ifndef _WIN32
+        const int inherited = inherited_prio.load(std::memory_order_relaxed);
+        return inherited < prio ? inherited : prio;
+#else
+        return prio;
+#endif
+    }
+    ~KThread() override;                // releases native handle/state; never terminates a borrowed caller
     ObjType type() const override { return ObjType::Thread; }
     bool signaled() const override { return exited; }
 };
@@ -131,17 +155,21 @@ uint32_t thread_create(const ThreadParams& p);
 uint32_t thread_start(uint32_t handle);                    // result code
 [[noreturn]] void thread_exit();                           // svcExitThread for the calling guest thread
 // Turns the calling host thread into the main guest thread (stack allocated in the kernel region). Returns its handle.
+// POSIX borrows the caller (no pthread creation/join/detach) and rejects an already active guest or invalid stack size.
+// Release on that same caller before teardown. Its native thread remains alive; TLS retains ownership even if the handle closes.
 uint32_t main_thread_adopt(uint64_t stack_size, const char* name = "main");
 void main_thread_release();                                // the adopted main thread is done: unregisters it from diag and marks it exited
 KThread* current_thread();                                 // nullptr on a host thread that is not a guest thread
 ::Ctx* current_ctx();                                      // current_thread()->ctx or nullptr
 std::vector<std::shared_ptr<KThread>> threads();           // every thread ever created and not yet destroyed
 bool thread_join(uint32_t handle, uint32_t timeout_ms);    // host-side wait for the thread to finish (tests, shutdown)
+// POSIX owned worker: timeout bounds guest work; pthread_join drains native TLS cleanup without a deadline.
+// Adopted caller: waits only for guest release, never joins its app-owned host thread.
 void kernel_reset();                                       // tests: join/forget threads, clear handles, sync state (no thread may run guest code)
 uint64_t thread_count_running();                           // started and not yet exited
-bool thread_set_priority(KThread& t, int hos_prio);       // updates the object and the host thread
+bool thread_set_priority(KThread& t, int hos_prio);       // POSIX: false (console scheduling is not implemented)
 int app_core_count();                 // application cores: 3 (Switch 1) or 6 (Switch 2)
-bool thread_set_core_mask(KThread& t, int ideal_core, uint64_t mask);   // console cores; false when mask has no usable core
+bool thread_set_core_mask(KThread& t, int ideal_core, uint64_t mask);   // false when no usable core or native affinity cannot be applied
 
 // ---- scheduling model (console cores) ----------------------------------------------------------------------------------------
 // The console runs the highest-priority ready thread on each of its three application cores. The model gives every console core one host
@@ -166,7 +194,7 @@ int sched_current_core();
 void sched_set_process_priority(bool interactive);
 void sched_apply(KThread& t);            // (re)applies affinity + priority of t to its host thread
 std::string sync_wait_report();          // the guest threads blocked in WaitForAddress / process-wide keys / mutex hand-overs, with the word each waits on (watchdog dump; never blocks)
-void yield_host();                       // the calling thread offers its processor to another ready thread (SwitchToThread), unless the starvation guard aged it
+void yield_host();                       // offers the host processor; Windows retains its starvation-guard exception
 void starvation_guard_start();           // ages guest threads the host leaves ready but never runs (starvation_guard.cpp, [sched] starvation_guard)
 void starvation_guard_stop();
 uint64_t starvation_boosts();            // boosts given so far
@@ -180,9 +208,24 @@ constexpr uint64_t kTickHzSwitch1 = 19200000;   // Switch 1 system tick (CNTFRQ_
 constexpr uint64_t kTickHzSwitch2 = 31250000;   // Switch 2 system tick (SDK 20.5 for Switch 2 uses 31.25 MHz)
 uint64_t tick_hz();                      // the registered game's platform tick frequency
 void sleep_ns(int64_t ns);               // high-resolution sleep; <= 0 yields
+// POSIX: may park at the lifecycle gate in an outer SVC. Call without subsystem
+// locks/borrowed guest pointers; blocked hooks run active, between gated host sleeps.
 
 // ---- kernel-level synchronisation (the SVC semantics; kernel_sync.cpp) -------------------------------------------------------
 // ArbitrateLock / WaitProcessWideKeyAtomic / WaitForAddress ... operate on guest memory words. Exposed for tests and for HLE code.
+// Guest-word accesses below require stable accessible memory (RW for mutations);
+// these legacy backends are NOT directly exposed as POSIX SVCs. Alignment alone is not an
+// access check. is_mapped accepts R/RX pages and vm_query is independent metadata.
+// Exposure requires an authoritative committed-page/permission borrow excluding
+// unmap, decommit and protection changes for each short atomic/read/write phase.
+// Release every borrow and subsystem lock before parking/lifecycle suspension;
+// re-borrow at handover/reacquisition, propagating access failure to the waiter.
+// Use kernel-lock -> memory-borrow ordering, with no reverse callback into kernel
+// synchronization. A borrow must not outlive its operation or pin pages for a wait.
+// The address-only queues below cannot authenticate which caller may hand over a
+// waiter. POSIX mutex SVCs instead use the checked owner-scoped private backend.
+// POSIX address SVCs use checked private adapters over the shared process queue;
+// they retain the guest waiter and treat plain Signal as a non-dereferenced key.
 uint32_t arbitrate_lock(uint32_t owner_handle, uint64_t addr, uint32_t tag);
 uint32_t arbitrate_unlock(uint64_t addr);
 uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout_ns);

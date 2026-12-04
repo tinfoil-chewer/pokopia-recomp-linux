@@ -25,7 +25,7 @@ uint64_t guest_function_of(uint64_t host_rip);
 // ---- HLE thunks ----------------------------------------------------------------------------------------------------
 // Each thunk is a 16-byte slot in [mem::kHleBase, +mem::kHleSize). Calling the address through call_indirect runs the host
 // handler with the guest registers; the handler returns by writing x0.. and returning (the caller continues after the call).
-uint64_t hle_register(const char* name, HleFn fn);        // makes/updates the thunk for `name`; returns its address
+uint64_t hle_register(const char* name, HleFn fn, bool guest_unwind = false); // only audited lock-free EH providers may escape their host frame
 uint64_t hle_address(const char* name);                   // thunk for `name`; an unknown name gets a logging stub (x0 = 0)
 HleFn hle_lookup(const char* name);                       // the registered handler or nullptr (stubs are not "registered")
 bool hle_is_thunk(uint64_t addr);

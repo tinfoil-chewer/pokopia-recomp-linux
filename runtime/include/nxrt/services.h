@@ -15,6 +15,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,7 +27,79 @@ namespace nxrt::services {
 // ---- registration ---------------------------------------------------------------------------------------------------------
 // Registers every service in this library with ipc::register_service. Safe to call again after ipc::registry_reset().
 void register_all();
-// Puts the process-wide state of every service back to its start-up value (tests, a restart of the guest).
+// Registers the portable production lm logger only; does not enable fatal or other OS services.
+void register_log_service();
+// Registers the applet manager; POSIX rejects unsupported platform controls, saves and library applets.
+void register_am();
+// POSIX policy, not recovered Horizon semantics or discovered application metadata.
+// Only an explicitly Empty inventory permits mount-status success; no add-on mounts are enabled.
+enum class AddOnContentInventory { Unknown, Empty };
+void register_aoc_service(AddOnContentInventory inventory = AddOnContentInventory::Unknown);
+// Registers only the pctl factory aliases, not unrelated offline network services.
+void register_parental_control_service();
+// Registers only the production random service, backed by the host CSPRNG.
+void register_csrng_service();
+// Selective hwopus manager. POSIX exposes upstream's virtual 0x8000 work reservation,
+// not real decoding: every decoder open is refused, including the PC silence fallback.
+void register_hwopus_service();
+// Upstream deliberate offline/no-device answers (stpl:u, caps, mii, nfc/nfp, etc.).
+// POSIX leaves csrng, aoc:u and the durable ectx writer to their explicit registration APIs.
+void register_misc();
+void misc_reset();
+// Shared-font plumbing. POSIX reads only an explicitly provisioned open DejaVuSans.ttf
+// from [pl] font_dir; no console dumps or system fonts. Missing fonts are logged empty slots.
+void register_pl();
+void pl_reset();
+// Upstream offline network services, including friends, SSL contexts and BCAT.
+// No host networking is enabled; unknown commands still fail.
+void register_network();
+void network_reset();
+#ifndef _WIN32
+// Selective bsd:s client initialization only: Cmd36 registration and StartMonitoring, one live local client per process,
+// released with its last session. No sockets, resolver or host networking; other BSD commands stay unsupported.
+void register_socket_service();
+// Selective bcat:u root and creator0 local IBcatService; no storage/content/delivery commands.
+void register_bcat_service();
+// Select idle virtual GameShare: stpl:u factory0, zero guest-input memory300 and virtual work-size1 only.
+void register_streamplay_service();
+#endif
+#ifndef _WIN32
+// Explicit account-switch policy: application metadata or an embedding's documented port/user setting.
+// Unconfigured remains unknown/refused; registration does not discover accounts or saves.
+// The configured virtual launch UID/profile uses upstream's offline model, never real Nintendo identity or authentication.
+void register_account_service(std::optional<bool> user_account_switch_locked = std::nullopt);
+// Requested performance metadata shared with AM; no PSM/battery or host clock control.
+void register_power_service();
+// Read-only language/region queries on set; no set:sys firmware or identity stand-ins.
+bool register_language_settings_service();
+void register_hid();
+void hid_reset(); // Join the sampler before resetting kernel handles or memory.
+// Optional production audio component; quiesce guest callers before reset.
+void register_audio();
+void audio_reset();
+// POSIX/Android port policy: durable app-private ectx writer; 511 non-recycled slots,
+// 64 MiB committed-record budget. Explicit absolute directory, never reset_all() state.
+bool register_error_context_service(const std::string& directory);
+// Read-only production time:u, using host UTC/monotonic clocks and explicit UTC rules.
+// Other configured zones fail registration; no firmware timezone database is loaded.
+bool register_time_user_service();
+// Read-only virtual RomFS IStorage for the SDK's own MountRom parser.
+// Explicit source; disabled-only access logging, no saves, devices or writable filesystem.
+bool register_romfs_service(const std::string& directory);
+// Opt-in account save namespace (port policy; the default registrations above have no save access). The embedding supplies one
+// absolute app-private root and selects CreateNew (atomically make a fresh root; an existing entry fails as occupied) or
+// ReopenSelected (only that root, created earlier by CreateNew for the same configured title/UID). Nothing is discovered or imported.
+// The namespace holds the root and an exclusive lock until its last reference (registrations, sessions, open files) drops;
+// null with `error` set on failure. Pass the same namespace to both registrations below.
+class SaveNamespace;
+enum class SaveNamespaceMode { CreateNew, ReopenSelected };
+std::shared_ptr<SaveNamespace> open_save_namespace(const std::string& absolute_root, SaveNamespaceMode mode, std::string* error);
+// AM IApplicationFunctions EnsureSaveData creates/checks the configured user's account save in `saves`.
+void register_am(std::shared_ptr<SaveNamespace> saves);
+// The RomFS provider above plus fsp-srv OpenSaveDataFileSystem (51) for that account save only.
+bool register_romfs_service(const std::string& directory, std::shared_ptr<SaveNamespace> saves);
+#endif
+// Resets volatile service state (tests, a restart of the guest), not persistent diagnostic records.
 void reset_all();
 // Names of the services register_all() registers (sorted).
 std::vector<std::string> registered_names();
@@ -70,11 +143,11 @@ private:
 };
 
 // Shared memory handed to the guest (hid, pl:u, the audio renderer's work buffer ...). `host()` is where the service writes: it is the
-// kernel-region buffer until the guest maps the object (MapSharedMemory), and the guest's view afterwards (the kernel tracks that in
-// KSharedMemory::host), so always write through host(), never through a pointer cached at creation.
+// Windows kernel buffer until mapping, then the guest's view. POSIX keeps a stable
+// memfd primary coherent with all guest views. Always write through host().
 class ServiceSharedMemory {
 public:
-    explicit ServiceSharedMemory(uint64_t size, const char* name = "");
+    explicit ServiceSharedMemory(uint64_t size, const char* name = "", uint32_t remote_perm = 3);
     uint64_t host() const { return obj_ ? obj_->host : 0; }
     uint64_t size() const { return obj_ ? obj_->size : 0; }
     uint32_t new_handle() const;            // a new handle onto the same object (each handle is closed by the guest)

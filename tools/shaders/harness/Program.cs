@@ -60,6 +60,13 @@ namespace SpirvHarness
             Debug = args.Contains("--debug-mode");
             try
             {
+                int sizeAt = Array.IndexOf(args, "--subgroup-size");
+                if (sizeAt >= 0)
+                {
+                    if (sizeAt + 1 == args.Length || args[sizeAt + 1] is not ("32" or "64"))
+                        throw new ArgumentException("--subgroup-size requires 32 or 64 (the host execution width)");
+                    StaticGpuAccessor.HostSubgroupSize = int.Parse(args[sizeAt + 1]);
+                }
                 if (args.Length >= 2 && args[0] == "--batch") return Batch(args);
                 if (args.Length >= 2 && !args[0].StartsWith("-")) return Single(args);
             }
@@ -67,8 +74,8 @@ namespace SpirvHarness
             {
                 Console.Error.WriteLine(e.Message);
             }
-            Console.Error.WriteLine("usage: spirv_harness <code.bin> <ctrl.bin> [-o out.spv] [--glsl] [--glslc <GLSLC output, NVN2>]\n" +
-                                    "       spirv_harness --batch <extracted dir> --out <dir> [--jobs N] [--limit N] [--no-val] [--no-retry] [--debug-mode] [--target-env E] [--host desktop|moltenvk] [--spirv-val PATH] [--reflect <Ampere corpus>]");
+            Console.Error.WriteLine("usage: spirv_harness <code.bin> <ctrl.bin> [-o out.spv] [--glsl] [--glslc <GLSLC output, NVN2>] [--subgroup-size 32|64]\n" +
+                                    "       spirv_harness --batch <extracted dir> --out <dir> [--jobs N] [--limit N] [--no-val] [--no-retry] [--debug-mode] [--target-env E] [--host desktop|moltenvk] [--subgroup-size 32|64] [--spirv-val PATH] [--reflect <Ampere corpus>]");
             return 2;
         }
 
@@ -91,6 +98,7 @@ namespace SpirvHarness
         {
             bool glsl = args.Contains("--glsl");
             string output = Opt(args, "-o", Path.ChangeExtension(args[0], glsl ? ".glsl" : ".spv"));
+            if (!glsl) CheckSubgroupTarget(Path.GetDirectoryName(Path.GetFullPath(output)), false);
             string glslcPath = Opt(args, "--glslc", null);
             Result r = Translate(File.ReadAllBytes(args[0]), File.ReadAllBytes(args[1]), out byte[] spv, glsl, glslcPath);
             if (spv != null) File.WriteAllBytes(output, spv);
@@ -365,6 +373,28 @@ namespace SpirvHarness
             }
         }
 
+        // A cache hash identifies guest code, not its host warp specialization. Never bless old binaries by
+        // retroactively tagging an unmarked cache, including a sibling pack that could shadow new loose files.
+        static void CheckSubgroupTarget(string dir, bool create)
+        {
+            string path = Path.Combine(dir, "subgroup_size.txt");
+            string width = StaticGpuAccessor.HostSubgroupSize == 64 ? "64" : "32";
+            if (File.Exists(path))
+            {
+                string recorded = Encoding.ASCII.GetString(File.ReadAllBytes(path)).Trim(' ', '\t', '\r', '\n', '\v', '\f');
+                if (recorded != width)
+                    throw new ArgumentException("Existing subgroup_size.txt is invalid or disagrees with the requested width; use a separate cache");
+            }
+            else if (create)
+            {
+                string pack = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir)) + ".preload.pack";
+                if (Directory.EnumerateFileSystemEntries(dir).Any() || File.Exists(pack) || File.Exists(pack + ".new"))
+                    throw new ArgumentException("Cannot specialize an unmarked nonempty cache or existing pack; use a fresh directory");
+                using FileStream file = new(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                file.Write(Encoding.ASCII.GetBytes(width + "\n"));
+            }
+        }
+
         static int Batch(string[] args)
         {
             // --reflect <Ampere corpus>: find each block's GLSLC output (reflection section) by code hash.
@@ -383,6 +413,7 @@ namespace SpirvHarness
 
             List<Job> jobs = LoadJobs(root);
             if (limit > 0) jobs = jobs.Take(limit).ToList();
+            CheckSubgroupTarget(outDir, args.Contains("--subgroup-size"));
             Console.WriteLine($"{jobs.Count} distinct code blocks, {jobsN} jobs, validation {(validate ? targetEnv : "off")}");
 
             ConcurrentBag<Result> results = new();

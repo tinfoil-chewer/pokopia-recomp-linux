@@ -18,6 +18,7 @@
 #include "nxrt/nvn_backend.h"
 
 #include "nvn_core.h"
+#include "nvn_device_caps.h"
 #include "nvn_shaders.h"
 #include "nvn_spirv_patch.h"
 
@@ -33,6 +34,7 @@ struct BindingDesc {
 };
 
 struct ProgLayout {
+    bool ordered_color = false;
     VkDescriptorSetLayout sets[4] = {};
     VkPipelineLayout layout = VK_NULL_HANDLE;
     std::vector<BindingDesc> bindings;          // every used descriptor of every stage, sorted by (set, binding)
@@ -58,8 +60,8 @@ struct GraphicsKey {
     uint32_t depth_format = 0, stencil_format = 0;
     uint32_t samples = 1;
     uint32_t attr_count = 0;
-    KeyAttr attr[16] = {};
-    uint8_t binding_instance[16] = {};          // 1 = per-instance rate
+    KeyAttr attr[kVertexSlots] = {};
+    uint8_t binding_instance[kVertexSlots] = {};          // 1 = per-instance rate
     // blend, per colour slot
     uint8_t blend_enable[8] = {};
     uint8_t blend_src_rgb[8] = {}, blend_dst_rgb[8] = {}, blend_src_a[8] = {}, blend_dst_a[8] = {};   // VkBlendFactor
@@ -74,7 +76,7 @@ struct GraphicsKey {
     uint8_t xfb = 0;                            // the vertex shader runs with transform feedback (captured outputs, no fragment stage)
     uint8_t dual_src = 0;                       // a blend factor of an enabled attachment reads the second source (fragment output moved to Location 0, Index 1)
     uint8_t no_out = 0;                         // the pass has no colour attachment: the fragment shader's outputs become private variables
-    uint8_t pad[0 + 1] = {};
+    uint8_t ordered_color = 0;                  // 1 = admitted ordered color with dynamic local read; replaces the old padding byte
     // Tessellation control and evaluation stages (null: none). Last, so that the prewarm key file keeps its record layout (it records the bytes
     // before these and never a tessellated key). A key with them has topology PATCH_LIST and patch_control_points = the NVN patch size.
     const ShaderInfo* tess[2] = {};
@@ -84,9 +86,9 @@ struct GraphicsKey {
 
 // The pipeline for a key, created on first use (logged; counters). Null on failure (the draw is skipped).
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
+bool vertex_inputs_supported(const GraphicsKey& key);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
-
 // The shader module each stage of a key runs (the translated one or a patched variant: varyings the next stage reads, integer attributes,
 // stream-out, dual-source, private outputs, HDR tone map), by stage slot as in GraphicsKey::stage, then 3 tessellation control and 4 evaluation
 // (GraphicsKey::tess); null = no such stage. False on a Vulkan error.

@@ -19,18 +19,14 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "nxrt/log.h"
-#include "nxrt/tt.h"
+#include "nxrt/memory.h"
 #include "services_internal.h"
-
-#include <windows.h>
-#include <bcrypt.h>
-
-#pragma comment(lib, "bcrypt")
 
 namespace nxrt::services {
 
@@ -55,20 +51,21 @@ constexpr uint32_t kOlscNotInitialized = res(179, 101);
 // Mii: ScarletNX misc.c MII_NOT_FOUND / MII_INVALID_ARGUMENT (module 126 Mii). Not verified against Switchbrew.
 constexpr uint32_t kMiiNotFound = res(126, 4);
 constexpr uint32_t kMiiInvalidArgument = res(126, 1);
-// aoc: ScarletNX misc.c AOC_NO_PURCHASED_PRODUCT (module 164 = Ec, per Switchbrew) and AOC_NOT_CONNECTED (module 110 = Nifm).
-constexpr uint32_t kAocNoPurchase = res(164, 400);
-constexpr uint32_t kAocNotConnected = res(110, 300);
 
 // Sizes
 constexpr uint64_t kCharInfoSize = 0x58;          // nn::mii::CharInfo (ScarletNX misc.swipc)
-constexpr uint64_t kAocBaseIdOffset = 0x1000;     // add-on content base id = application id + 0x1000
-constexpr uint32_t kOpusWorkBufferSize = 0x8000;  // fixed size reported by GetWorkBufferSize* (page aligned, as Switchbrew says)
+constexpr uint32_t kOpusWorkBufferSize = 0x8000;  // upstream virtual reservation, not a measured decoder requirement
 constexpr uint64_t kIrsSharedMemorySize = 0x1000; // size of the IR sensor shared memory handed out by GetIrsensorSharedMemoryHandle
 constexpr size_t kMmSlots = 16;                    // clock requests kept at once (ScarletNX misc.c keeps a fixed table too)
 
 // ---- helpers ---------------------------------------------------------------------------------------------------------------------
-void zero_buffer(const ipc::Buffer& b) {
+uint32_t zero_buffer(const ipc::Buffer& b) {
+#ifdef _WIN32
     if (b.addr && b.size) std::memset(buf_mut(b), 0, static_cast<size_t>(b.size));
+#else
+    if (!mem::zero_guest(b.addr, b.size)) return kernel::kInvalidAddress;
+#endif
+    return 0;
 }
 
 // A command that is accepted and ignored (logged at Debug).
@@ -89,40 +86,12 @@ Handler refuse(uint32_t rc, const char* tag, const char* what) {
 
 // Events held for the process (signalled never: none of these services has an event to raise).
 struct MiscEvents {
-    ServiceEvent aoc_list_changed;
-    ServiceEvent aoc_purchased;
     ServiceEvent nfc_available, nfc_activate, nfc_deactivate;
     ServiceEvent nfp_available, nfp_activate, nfp_deactivate;
 };
 MiscEvents& events() {
     static MiscEvents e;
     return e;
-}
-
-// ---- csrng ----------------------------------------------------------------------------------------------------------------------
-// GenerateRandomBytes(buffer<u8, 6> data): fills the output buffer from the Windows CSPRNG.
-std::shared_ptr<Service> make_csrng() {
-    return make_iface("csrng", [](Service& s) {
-        s.add_cmd(0, "GenerateRandomBytes", [](Request& req, Response&) -> uint32_t {
-            const ipc::Buffer b = req.out_buf(0);
-            uint64_t off = 0;
-            if (tt::deterministic()) {                       // test tooling: a seeded stream, so replays see the same random numbers
-                tt::rng_fill(buf_mut(b), static_cast<size_t>(b.size));
-                return 0;
-            }
-            while (off < b.size) {
-                const uint64_t n = std::min<uint64_t>(b.size - off, 0x10000000ull);
-                const NTSTATUS st = BCryptGenRandom(nullptr, buf_mut(b) + off, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-                if (!BCRYPT_SUCCESS(st)) {
-                    NXLOG_E("csrng", "BCryptGenRandom failed: 0x%lX", static_cast<unsigned long>(st));
-                    return kNotSupported;
-                }
-                off += n;
-            }
-            NXLOG_D("csrng", "GenerateRandomBytes: %llu bytes", static_cast<unsigned long long>(b.size));
-            return 0;
-        });
-    });
 }
 
 // ---- ldr:ro -----------------------------------------------------------------------------------------------------------------------
@@ -246,7 +215,9 @@ std::shared_ptr<Service> make_mm() {
 // No Opus decoder on this host yet: the decoders open and "decode" to silence of the right length, so titles that need one (Mario Kart
 // World opens one at boot and aborts on a refusal) run with their Opus voices muted. The length comes from the packet's TOC byte
 // (RFC 6716 section 3.1). Input: Nintendo's 8-byte header (u32 big-endian payload size, u32 final range) then the Opus packet.
+// Windows keeps this baseline. POSIX exposes only compatibility-size queries and refuses every decoder open.
 
+#ifdef _WIN32
 // Samples per channel at `rate` of one Opus packet (0 when the header or TOC is unusable).
 uint32_t opus_packet_samples(const uint8_t* p, size_t n, uint32_t rate) {
     if (n < 1) return 0;
@@ -270,7 +241,7 @@ std::shared_ptr<Service> make_hwopus_decoder(uint32_t rate, uint32_t channels) {
         // Decode*: consumed bytes, samples per channel [, performance time]; the PCM (s16 interleaved) is zero.
         auto decode = [rate, channels](bool perf) -> Handler {
             return [rate, channels, perf](Request& req, Response& rsp) -> uint32_t {
-                const ipc::Buffer in = req.in_buf(0), out = req.out_buf(0);
+                const ipc::Buffer in = input_buffer_for_access(req, 0), out = output_buffer_for_access(req, 0);
                 const uint8_t* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(in.addr));
                 uint32_t consumed = 0, samples = 0;
                 if (src && in.size >= 8) {
@@ -283,8 +254,8 @@ std::shared_ptr<Service> make_hwopus_decoder(uint32_t rate, uint32_t channels) {
                 if (out.addr && out.size) {
                     const uint64_t bytes = std::min<uint64_t>(out.size, uint64_t(samples) * channels * 2);
                     samples = static_cast<uint32_t>(bytes / (channels * 2));
-                    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), 0, static_cast<size_t>(out.size));
                 }
+                if (const auto result = zero_buffer(out)) return result;
                 rsp.push<uint32_t>(consumed);
                 rsp.push<uint32_t>(samples);
                 if (perf) rsp.push<uint64_t>(0);
@@ -303,16 +274,18 @@ std::shared_ptr<Service> make_hwopus_decoder(uint32_t rate, uint32_t channels) {
         s.add_cmd(9, "DecodeInterleavedForMultiStream", decode(true));
     });
 }
+#endif
 
 std::shared_ptr<Service> make_hwopus() {
     return make_iface("IHardwareOpusDecoderManager", [](Service& s) {
+#ifdef _WIN32
         // Open*(params..., work buffer size, transfer memory): a silent decoder. Raw arguments of the old forms are
         // {s32 sample rate, s32 channels, u32 work size}; the Ex forms pass OpusParametersEx {sample rate, channels, ...} in a buffer.
         auto open = [](bool ex) -> Handler {
             return [ex](Request& req, Response& rsp) -> uint32_t {
                 uint32_t rate = 0, ch = 0;
                 if (ex) {
-                    const ipc::Buffer b = req.in_buf(0);
+                    const ipc::Buffer b = input_buffer_for_access(req, 0);
                     if (b.addr && b.size >= 8) {
                         std::memcpy(&rate, reinterpret_cast<const void*>(static_cast<uintptr_t>(b.addr)), 4);
                         std::memcpy(&ch, reinterpret_cast<const void*>(static_cast<uintptr_t>(b.addr + 4)), 4);
@@ -329,11 +302,28 @@ std::shared_ptr<Service> make_hwopus() {
             };
         };
         s.add_cmd(0, "OpenHardwareOpusDecoder", open(false));
-        s.add_cmd(2, "OpenHardwareOpusDecoderForMultiStream", refuse(kNotSupported, "hwopus", "OpenHardwareOpusDecoderForMultiStream"));
         s.add_cmd(4, "OpenHardwareOpusDecoderEx", open(true));
+#else
+        s.add_cmd(0, "OpenHardwareOpusDecoder", refuse(kNotSupported, "hwopus", "OpenHardwareOpusDecoder: no real decoder"));
+        s.add_cmd(4, "OpenHardwareOpusDecoderEx", refuse(kNotSupported, "hwopus", "OpenHardwareOpusDecoderEx: no real decoder"));
+#endif
+        s.add_cmd(2, "OpenHardwareOpusDecoderForMultiStream", refuse(kNotSupported, "hwopus", "OpenHardwareOpusDecoderForMultiStream"));
         s.add_cmd(6, "OpenHardwareOpusDecoderForMultiStreamEx", refuse(kNotSupported, "hwopus", "OpenHardwareOpusDecoderForMultiStreamEx"));
         const Handler size = [](Request& req, Response& rsp) -> uint32_t {
+#ifndef _WIN32
+            // This compatibility reservation is parameter-independent, not codec
+            // validation. Check supplied input spans without borrowing/dereferencing them.
+            for (const auto* buffers : {&req.a, &req.x})
+                for (const auto& buffer : *buffers)
+                    if (buffer.size && !mem::is_mapped(buffer.addr, buffer.size)) {
+                        NXLOG_W("hwopus", "work reservation input is not owned readable guest memory");
+                        return kernel::kInvalidAddress;
+                    }
+            NXLOG_I("hwopus", "cmd %u: virtual compatibility work reservation %u; decoder opens remain unsupported",
+                    req.cmd, kOpusWorkBufferSize);
+#else
             NXLOG_I("hwopus", "game asked for the Opus work buffer size (cmd %u); reporting %u", req.cmd, kOpusWorkBufferSize);
+#endif
             rsp.push<uint32_t>(kOpusWorkBufferSize);
             return 0;
         };
@@ -346,93 +336,11 @@ std::shared_ptr<Service> make_hwopus() {
     });
 }
 
-// ---- aoc:u ------------------------------------------------------------------------------------------------------------------------
-// No add-on content is installed. The base id of the title's add-on content is its program id + 0x1000.
-std::shared_ptr<Service> make_purchase_manager() {
-    return make_iface("IPurchaseEventManager", [](Service& s) {
-        s.add_cmd(2, "GetPurchasedEventReadableHandle", [](Request&, Response& rsp) -> uint32_t {
-            rsp.out_copy.push_back(events().aoc_purchased.new_handle());
-            return 0;
-        });
-        s.add_cmd(3, "PopPurchasedProductInfo", refuse(kAocNoPurchase, "aoc", "PopPurchasedProductInfo"));
-        s.add_cmd(4, "PopPurchasedProductInfoWithUid", refuse(kAocNoPurchase, "aoc", "PopPurchasedProductInfoWithUid"));
-    });
-}
-std::shared_ptr<Service> make_contents_manager() {
-    return make_iface("IContentsServiceManager", [](Service& s) {
-        // The authorization token comes from the network, which this console does not have.
-        s.add_cmd(0, "RequestContentsAuthorizationToken", refuse(kAocNotConnected, "aoc", "RequestContentsAuthorizationToken"));
-    });
-}
-std::shared_ptr<Service> make_aoc() {
-    return make_iface("IAddOnContentManager", [](Service& s) {
-        // Count and list answer zero entries. The list commands also zero their index buffer.
-        s.add_cmd(0, "CountAddOnContentByApplicationId", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<int32_t>(0);
-            return 0;
-        });
-        s.add_cmd(1, "ListAddOnContentByApplicationId", [](Request& req, Response& rsp) -> uint32_t {
-            zero_buffer(req.out_buf(0));
-            rsp.push<int32_t>(0);
-            return 0;
-        });
-        s.add_cmd(2, "CountAddOnContent", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<int32_t>(0);
-            return 0;
-        });
-        s.add_cmd(3, "ListAddOnContent", [](Request& req, Response& rsp) -> uint32_t {
-            zero_buffer(req.out_buf(0));
-            rsp.push<int32_t>(0);
-            return 0;
-        });
-        s.add_cmd(4, "GetAddOnContentBaseIdByApplicationId", [](Request& req, Response& rsp) -> uint32_t {
-            rsp.push<uint64_t>(req.arg<uint64_t>(0) + kAocBaseIdOffset);
-            return 0;
-        });
-        s.add_cmd(5, "GetAddOnContentBaseId", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint64_t>(profile().program_id + kAocBaseIdOffset);
-            NXLOG_I("aoc", "GetAddOnContentBaseId: 0x%016llX", static_cast<unsigned long long>(profile().program_id + kAocBaseIdOffset));
-            return 0;
-        });
-        s.add_cmd(6, "PrepareAddOnContentByApplicationId", accept("aoc", "PrepareAddOnContentByApplicationId"));
-        s.add_cmd(7, "PrepareAddOnContent", accept("aoc", "PrepareAddOnContent"));
-        const Handler list_event = [](Request&, Response& rsp) -> uint32_t {
-            rsp.out_copy.push_back(events().aoc_list_changed.new_handle());
-            return 0;
-        };
-        s.add_cmd(8, "GetAddOnContentListChangedEvent", list_event);
-        s.add_cmd(9, "GetAddOnContentLostErrorCode", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint64_t>(0);   // no add-on content was lost
-            return 0;
-        });
-        s.add_cmd(10, "GetAddOnContentListChangedEventWithProcessId", list_event);
-        s.add_cmd(11, "NotifyMountAddOnContent", accept("aoc", "NotifyMountAddOnContent"));
-        s.add_cmd(12, "NotifyUnmountAddOnContent", accept("aoc", "NotifyUnmountAddOnContent"));
-        s.add_cmd(13, "IsAddOnContentMountedForDebug", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint8_t>(0);
-            return 0;
-        });
-        s.add_cmd(50, "CheckAddOnContentMountStatus", accept("aoc", "CheckAddOnContentMountStatus"));
-        const Handler purchase = [](Request&, Response& rsp) -> uint32_t {
-            rsp.push_object(make_purchase_manager());
-            return 0;
-        };
-        s.add_cmd(100, "CreateEcPurchasedEventManager", purchase);
-        s.add_cmd(101, "CreatePermanentEcPurchasedEventManager", purchase);
-        s.add_cmd(110, "CreateContentsServiceManager", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push_object(make_contents_manager());
-            return 0;
-        });
-        s.add_cmd(200, "SetRequiredAddOnContentsOnContentsAvailabilityTransition",
-                  accept("aoc", "SetRequiredAddOnContentsOnContentsAvailabilityTransition"));
-    });
-}
-
 // ---- caps:u (caps:su is in album.cpp) --------------------------------------------------------------------------------------------
 // Album reading: lists are empty (Pokopia main imports no album list or load function, only nn::album::SaveScreenshot).
 Handler album_list() {
     return [](Request& req, Response& rsp) -> uint32_t {
-        zero_buffer(req.out_buf(0));
+        if (const auto result = zero_buffer(output_buffer_for_access(req, 0))) return result;
         rsp.push<uint64_t>(0);
         return 0;
     };
@@ -474,7 +382,7 @@ std::shared_ptr<Service> make_mii_database() {
         };
         s.add_cmd(2, "GetCount", count);
         const Handler get = [](Request& req, Response& rsp) -> uint32_t {
-            zero_buffer(req.out_buf(0));
+            if (const auto result = zero_buffer(output_buffer_for_access(req, 0))) return result;
             rsp.push<int32_t>(0);
             return 0;
         };
@@ -592,7 +500,7 @@ std::shared_ptr<Service> make_nfc_user() {
             return 0;
         });
         s.add_cmd(404, "ListDevices", [](Request& req, Response& rsp) -> uint32_t {
-            zero_buffer(req.out_buf(0));
+            if (const auto result = zero_buffer(output_buffer_for_access(req, 0))) return result;
             rsp.push<int32_t>(0);
             return 0;
         });
@@ -637,7 +545,7 @@ std::shared_ptr<Service> make_nfp_user() {
             return 0;
         });
         s.add_cmd(2, "ListDevices", [](Request& req, Response& rsp) -> uint32_t {
-            zero_buffer(req.out_buf(0));
+            if (const auto result = zero_buffer(output_buffer_for_access(req, 0))) return result;
             rsp.push<int32_t>(0);
             return 0;
         });
@@ -731,6 +639,7 @@ std::shared_ptr<Service> make_olsc() {
 
 // ---- ectx:aw ----------------------------------------------------------------------------------------------------------------------
 // Error-context writer: the registrar takes the context and drops it.
+#ifdef _WIN32
 std::shared_ptr<Service> make_ectx_registrar() {
     return make_iface("nn::err::context::IContextRegistrar", [](Service& s) {
         s.add_cmd(0, "Complete", [](Request&, Response& rsp) -> uint32_t {
@@ -747,6 +656,7 @@ std::shared_ptr<Service> make_ectx() {
         });
     });
 }
+#endif
 
 // ---- pcm and banana ---------------------------------------------------------------------------------------------------------------
 // pcm: the interface has no command table in the sources read (Ryubing's IManager is empty; Switchbrew lists pcm as not present on
@@ -936,11 +846,15 @@ std::shared_ptr<ipc::Service> make_streamplay_user() {
 
 void register_misc() {
     add("stpl:u", [] { return make_streamplay_user(); });
-    add("csrng", [] { return make_csrng(); });
+#ifdef _WIN32
+    register_csrng_service();
+#endif
     add("ldr:ro", [] { return make_ro(); });
     add("mm:u", [] { return make_mm(); });
-    add("hwopus", [] { return make_hwopus(); });
-    add("aoc:u", [] { return make_aoc(); });
+    register_hwopus_service();
+#ifdef _WIN32
+    register_aoc_service();
+#endif
     add("caps:u", [] { return make_album_app(); });
     add("caps:su", [] { return make_screenshot_app(); });
     add("mii:u", [] { return make_mii_static(); });
@@ -948,7 +862,9 @@ void register_misc() {
     add("nfc:user", [] { return make_user_manager("nn::nfc::detail::IUserManager", &make_nfc_user); });
     add("nfc:mf:u", [] { return make_user_manager("nn::nfc::mifare::detail::IUserManager", &make_mifare_user); });
     add("nfp:user", [] { return make_user_manager("nn::nfp::detail::IUserManager", &make_nfp_user); });
+#ifdef _WIN32
     add("ectx:aw", [] { return make_ectx(); });
+#endif
     add("pcm", [] { return make_iface("pcm", [](Service&) {}); });
     add("banana", [] { return std::make_shared<BananaService>(); });
     add("htc", [] { return make_tma("nn::tma::IHtcManager", htc_cmds()); });
@@ -956,6 +872,73 @@ void register_misc() {
     add("htcs", [] { return make_tma("nn::tma::IHtcsManager", htcs_cmds()); });
     add("olsc:u", [] { return make_olsc(); });
 }
+
+void register_hwopus_service() {
+    add("hwopus", [] { return make_hwopus(); });
+}
+
+#ifndef _WIN32
+namespace {
+Handler checked_streamplay_command(size_t input_bytes, Handler handler) {
+    return [input_bytes, handler = std::move(handler)](Request& req, Response& rsp) -> uint32_t {
+        if (req.in_size < input_bytes) {
+            NXLOG_W("streamplay", "cmd %u requires at least %zu input bytes", req.cmd, input_bytes);
+            return kernel::kInvalidSize;
+        }
+        if (req.has_pid || !req.in_copy.empty() || !req.in_move.empty() || !req.in_services.empty() ||
+            !req.a.empty() || !req.b.empty() || !req.w.empty() || !req.x.empty() || !req.c.empty()) {
+            NXLOG_W("streamplay", "cmd %u takes no PID, buffers, handles or input interfaces", req.cmd);
+            return kernel::kInvalidCombination;
+        }
+        try {
+            return handler(req, rsp);
+        } catch (const std::bad_alloc&) {
+            NXLOG_W("streamplay", "cmd %u: allocation failed", req.cmd);
+            return kernel::kOutOfMemory;
+        }
+    };
+}
+
+std::shared_ptr<Service> make_idle_streamplay_user() {
+    return make_iface("nn::streamplay::detail::IUserService", [](Service& s) {
+        s.add_cmd(1, "GetRequiredMemorySize", checked_streamplay_command(8, [](Request& req, Response& rsp) -> uint32_t {
+            const auto size = streamplay_required_memory(req.arg<uint8_t>(0), req.arg<uint32_t>(4));
+            NXLOG_I("streamplay", "virtual compatibility work reservation %u; no streaming resources", size);
+            rsp.push<uint32_t>(size);
+            return 0;
+        }));
+        s.add_cmd(300, "GetHidSharedMemory", checked_streamplay_command(0, [](Request&, Response& rsp) -> uint32_t {
+            rsp.out.reserve(rsp.out.size() + 2 * sizeof(uint64_t));
+            rsp.out_copy.reserve(rsp.out_copy.size() + 1);
+            // Match upstream's fresh zeroed input region per query and its default mapping permissions.
+            ServiceSharedMemory memory(kStreamplayHidSharedMemorySize, "streamplay.hid");
+            if (!memory.ok()) return kernel::kOutOfMemory;
+            const auto handle = memory.new_handle();
+            if (!handle) {
+                NXLOG_W("streamplay", "GetHidSharedMemory: no kernel handle available");
+                return kernel::kOutOfHandles;
+            }
+            rsp.push<uint64_t>(kStreamplayHidSharedMemorySize);
+            rsp.push<uint64_t>(0);
+            rsp.out_copy.push_back(handle);
+            return 0;
+        }));
+    });
+}
+}  // namespace
+
+void register_streamplay_service() {
+    add("stpl:u", [] {
+        return make_iface("stpl:u", [](Service& s) {
+            s.add_cmd(0, "CreateUserService", checked_streamplay_command(4, [](Request&, Response& rsp) -> uint32_t {
+                // The source-predicted u32 is opaque; it does not select a host identity or a streaming mode.
+                rsp.push_object(make_idle_streamplay_user());
+                return 0;
+            }));
+        });
+    });
+}
+#endif
 
 // Process-wide state back to its start-up value: the clock requests, and the events (cleared).
 void misc_reset() {
@@ -966,8 +949,9 @@ void misc_reset() {
         for (auto& sl : s.slots) sl = MmSlot{};
     }
     MiscEvents& e = events();
-    e.aoc_list_changed.clear();
-    e.aoc_purchased.clear();
+#ifdef _WIN32
+    aoc_reset();
+#endif
     e.nfc_available.clear();
     e.nfc_activate.clear();
     e.nfc_deactivate.clear();

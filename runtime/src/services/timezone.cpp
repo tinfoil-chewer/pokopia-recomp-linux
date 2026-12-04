@@ -96,11 +96,13 @@ void civil_from_days(int64_t z, int64_t* y, int* m, int* d) {
     *y = yoe + era * 400 + (*m <= 2 ? 1 : 0);
 }
 
+#ifdef _WIN32
 int days_in_month(int64_t y, int m) {
     static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     const bool leap = (y % 4 == 0) && (y % 100 != 0 || y % 400 == 0);
     return (m == 2 && leap) ? 29 : kDays[m - 1];
 }
+#endif
 
 // ---- rule access (tzcode localtime.c semantics) ----
 
@@ -228,6 +230,7 @@ int to_posix_impl(const RuleImage& r, const CalendarTime& cal, int64_t out[2]) {
 
 // ---- host rule (Windows) ----
 
+#ifdef _WIN32
 struct AbbrMap {
     const char* windows_id;
     const char* iana;
@@ -314,7 +317,6 @@ int find_or_add(std::vector<HostType>& types, int32_t utoff, bool isdst, const s
     return static_cast<int>(types.size() - 1);
 }
 
-#ifdef _WIN32
 std::string wide_to_utf8(const wchar_t* w) {
     const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
     if (n <= 1) return {};

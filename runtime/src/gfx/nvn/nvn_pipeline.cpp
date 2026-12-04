@@ -13,13 +13,19 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <set>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/fragment_ordering.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_spirv_patch.h"
+#include "nvn_subgroup.h"
 #include "extras/hdr_nvn.h"
 #include "nxrt/extras.h"
 
@@ -46,6 +52,8 @@ std::unordered_map<const ShaderInfo*, VkShaderModule> g_modules;
 std::mutex g_module_id_mu;
 std::unordered_map<VkShaderModule, uint64_t> g_module_ids;   // every module create_module made: the hash of its words (module_content_id)
 std::atomic<uint64_t> g_built_at_draw{0};                    // whole pipelines built by the render thread at a draw
+std::set<std::string> g_device_refused_shaders;
+std::atomic<uint64_t> g_device_refused_count{0};
 std::atomic<bool> g_cache_dirty{false};
 std::atomic<uint32_t> g_new_since_save{0};      // pipelines and parts created since the cache file was last written
 bool g_cache_big = false;                       // the file loaded at start was large (a shader preparation made it): rewritten rarely, see pipeline_cache_dirty
@@ -152,6 +160,35 @@ void save_cache() {
 
 }  // namespace
 
+bool diagnostic_device_shader_refused(const ShaderInfo* shader, std::string& error) {
+    error.clear();
+#ifdef __ANDROID__
+    if (!active() || !shader || !config_get_bool("nvn", "emulator_diagnostic_unlinked_shaders", false)) return false;
+    char qemu[PROP_VALUE_MAX]{};
+    if (__system_property_get("ro.kernel.qemu", qemu) <= 0 || std::strcmp(qemu, "1") != 0) return false;
+    bool device_refusal = false;
+    if (validate_shader_subgroups(shader->spirv, device().limits_ext(), shader_cache().subgroup_size(), true,
+                                  error, &device_refusal)) {
+        if (gfx::validate_spirv_interlock(shader->spirv, device().features(), error, &device_refusal)) return false;
+    }
+    if (!device_refusal) return false;
+    std::lock_guard<std::recursive_mutex> lock(g_module_mu);
+    if (g_device_refused_shaders.insert(shader->hash).second) {
+        g_device_refused_count.fetch_add(1, std::memory_order_relaxed);
+        NXLOG_W(kTag, "EMULATOR DIAGNOSTIC: device-refused shader %s: %s; program not linked; no module or substitute",
+                shader->hash.c_str(), error.c_str());
+    }
+    return true;
+#else
+    (void)shader;
+    return false;
+#endif
+}
+
+uint64_t diagnostic_device_shader_refusal_count() {
+    return g_device_refused_count.load(std::memory_order_relaxed);
+}
+
 // A cache of hundreds of MB (the shader preparation's) is rewritten only after thousands of new pipelines: the new ones are few next to it and
 // the write takes seconds. The ordinary small cache is written whenever something new appeared, as before.
 bool pipeline_cache_dirty() {
@@ -172,9 +209,35 @@ uint64_t GraphicsKey::hash() const {
     return h;
 }
 
+static bool ordered_color_state(const ShaderInfo* shader, VkPipelineColorBlendStateCreateInfo& blend, std::string& error) {
+    VkAttachmentReference reference{0, VK_IMAGE_LAYOUT_GENERAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.inputAttachmentCount = subpass.colorAttachmentCount = 1;
+    subpass.pInputAttachments = subpass.pColorAttachments = &reference;
+    return gfx::configure_ordered_color_attachment(shader->spirv, device().features(), VK_SAMPLE_COUNT_1_BIT,
+                                                   subpass, blend, error);
+}
+
 // A module for SPIR-V words. The translator declares OpCapability Float64 in every module although no module uses a 64-bit float;
 // devices without shaderFloat64 (Intel iGPUs) reject that, so the capability is dropped when no OpTypeFloat 64 exists.
 static VkShaderModule create_module(const std::vector<uint32_t>& words, const char* what) {
+    const uint32_t subgroup_width = shader_cache().subgroup_size();
+#ifdef __ANDROID__
+    constexpr bool strict_subgroups = true;
+#else
+    const bool strict_subgroups = subgroup_width != 0;
+#endif
+    std::string subgroup_error;
+    if (!validate_shader_subgroups(words, device().limits_ext(), subgroup_width, strict_subgroups, subgroup_error)) {
+        NXLOG_E(kTag, "shader refused before module creation for %s: %s", what, subgroup_error.c_str());
+        return VK_NULL_HANDLE;
+    }
+    std::string ordering_error;
+    if (!gfx::validate_spirv_interlock(words, device().features(), ordering_error)) {
+        NXLOG_E(kTag, "shader refused before module creation for %s: %s", what, ordering_error.c_str());
+        return VK_NULL_HANDLE;
+    }
     std::vector<uint32_t> fixed;
     const std::vector<uint32_t>* code = &words;
     {
@@ -381,6 +444,36 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     if (it != g_layouts.end()) return &it->second;
 
     ProgLayout pl;
+    pl.ordered_color = has_input_attachment(stages[1]);
+    if (pl.ordered_color && !config_get_bool("nvn", "ordered_color", false)) {
+        NXLOG_E(kTag, "ordered color shader refused: explicitly enable [nvn] ordered_color for already-lowered shaders");
+        return nullptr;
+    }
+    for (int st = 0; st < 6; ++st) {
+        if (!stages[st]) continue;
+        if ((st != 1 && has_input_attachment(stages[st])) ||
+            (pl.ordered_color && st != 0 && st != 1)) {
+            NXLOG_E(kTag, "ordered color program requires only vertex and fragment stages");
+            return nullptr;
+        }
+        if (pl.ordered_color && st == 0)
+            for (const auto& binding : stages[st]->refl.bindings)
+                if (binding.used) {
+                    NXLOG_E(kTag, "ordered color vertex resources are not admitted");
+                    return nullptr;
+                }
+    }
+    if (pl.ordered_color) {
+        VkPipelineColorBlendAttachmentState attachment{};
+        VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        blend.attachmentCount = 1;
+        blend.pAttachments = &attachment;
+        std::string error;
+        if (!ordered_color_state(stages[1], blend, error)) {
+            NXLOG_E(kTag, "ordered color shader refused: %s", error.c_str());
+            return nullptr;
+        }
+    }
     std::map<std::pair<uint32_t, uint32_t>, size_t> index;
     for (int st = 0; st < 6; ++st) {
         const ShaderInfo* s = stages[st];
@@ -469,7 +562,7 @@ std::vector<SpvIntSlot> key_int_slots(const GraphicsKey& key) {
     // vertex inputs the shader declares as floats but the game feeds with integer attributes (key formats UINT / SINT)
     std::vector<SpvIntSlot> int_slots;
     if (key.stage[0] && !key.xfb)
-        for (uint32_t k = 0; k < key.attr_count && k < 16; ++k) {
+        for (uint32_t k = 0; k < key.attr_count && k < kVertexSlots; ++k) {
             const VkFormat f = static_cast<VkFormat>(key.attr[k].format);
             if (!vk_format_is_integer(f)) continue;
             for (const ShaderIo& in : key.stage[0]->refl.inputs)
@@ -546,7 +639,26 @@ void note_pipeline_created(double ms, const char* what) {
     NXLOG_D(kTag, "%s created in %.1f ms", what, ms);
 }
 
+bool vertex_inputs_supported(const GraphicsKey& key) {
+    const auto& limits = device().properties().limits;
+    if (key.attr_count > kVertexSlots || key.attr_count > limits.maxVertexInputAttributes) {
+        note_unsupported("vertex attribute count exceeds native limits");
+        return false;
+    }
+    for (uint32_t i = 0; i < key.attr_count; ++i) {
+        const auto& attribute = key.attr[i];
+        if (attribute.binding >= kVertexSlots || attribute.binding >= limits.maxVertexInputBindings ||
+            attribute.location >= kVertexSlots || attribute.location >= limits.maxVertexInputAttributes ||
+            attribute.offset > limits.maxVertexInputAttributeOffset) {
+            note_unsupported("vertex attribute location, binding or offset exceeds native limits");
+            return false;
+        }
+    }
+    return true;
+}
+
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
+    if (!vertex_inputs_supported(key)) return VK_NULL_HANDLE;
     ensure_cache();
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -559,7 +671,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     for (int i = 0; i < 5; ++i) {
         if (!sm.m[i]) continue;
         stages[ns] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        stages[ns].pNext = subgroup32_info(bits[i]);
+        stages[ns].pNext = shader_subgroup_info(bits[i]);
         stages[ns].stage = bits[i];
         stages[ns].module = sm.m[i];
         stages[ns].pName = "main";
@@ -567,11 +679,11 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     }
 
     // vertex input
-    VkVertexInputBindingDescription vb[16];
-    VkVertexInputAttributeDescription va[16];
+    VkVertexInputBindingDescription vb[kVertexSlots];
+    VkVertexInputAttributeDescription va[kVertexSlots];
     uint32_t nvb = 0, nva = 0;
-    bool binding_seen[16] = {};
-    for (uint32_t i = 0; i < key.attr_count && i < 16; ++i) {
+    bool binding_seen[kVertexSlots] = {};
+    for (uint32_t i = 0; i < key.attr_count; ++i) {
         const KeyAttr& a = key.attr[i];
         va[nva++] = {a.location, a.binding, static_cast<VkFormat>(a.format), a.offset};
         if (!binding_seen[a.binding]) {
@@ -626,6 +738,20 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     cb.logicOp = static_cast<VkLogicOp>(key.logic_op);
     cb.attachmentCount = key.color_count;
     cb.pAttachments = cba;
+    if (key.ordered_color) {
+        std::string error;
+        if (!layout.ordered_color || key.ordered_color != 1 || key.color_count != 1 || key.samples != 1 || key.alpha_to_coverage ||
+            key.depth_format || key.stencil_format || key.xfb || key.no_out || key.dual_src ||
+            key.tess[0] || key.tess[1] || key.stage[2] ||
+            !device().features().dynamic_rendering_local_read ||
+            !ordered_color_state(key.stage[1], cb, error)) {
+            NXLOG_E(kTag, "ordered color pipeline refused: %s", error.empty() ? "unsupported pipeline shape" : error.c_str());
+            return VK_NULL_HANDLE;
+        }
+    } else if (layout.ordered_color) {
+        NXLOG_E(kTag, "input attachment program requires an ordered color pipeline");
+        return VK_NULL_HANDLE;
+    }
 
     VkFormat cf[8];
     for (uint32_t i = 0; i < key.color_count && i < 8; ++i) cf[i] = static_cast<VkFormat>(key.color_format[i]);
@@ -724,7 +850,7 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
         VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.pNext = subgroup32_info(VK_SHADER_STAGE_COMPUTE_BIT);
+        ci.stage.pNext = shader_subgroup_info(VK_SHADER_STAGE_COMPUTE_BIT);
         ci.stage.module = m;
         ci.stage.pName = "main";
         ci.layout = layout.layout;
@@ -811,6 +937,11 @@ void pipeline_shutdown() {
     VkDevice d = vkdev();
     prewarm_shutdown();
     gpl_stop();
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_module_mu);
+        g_device_refused_shaders.clear();
+        g_device_refused_count.store(0, std::memory_order_relaxed);
+    }
     if (!g_cache_big || g_new_since_save.load() >= 300) save_cache();
     for (auto& [h, bucket] : g_gfx)
         for (auto& e : bucket) {
@@ -904,9 +1035,20 @@ struct PipelineGauges {
 PipelineGauges g_pipeline_gauges;
 }  // namespace
 
-const void* subgroup32_info(VkShaderStageFlagBits stage) {
+const void* shader_subgroup_info(VkShaderStageFlagBits stage) {
     static const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo k32 = {
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, 32};
+    static const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo k64 = {
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, 64};
+    const auto declared_width = shader_cache().subgroup_size();
+    if (declared_width) {
+        const auto required = required_shader_subgroup_size(device().limits_ext(), declared_width, stage);
+        return required == 32 ? &k32 : required == 64 ? &k64 : nullptr;
+    }
+#ifdef __ANDROID__
+    // Missing metadata is refused for subgroup-dependent modules, never guessed to be 32.
+    return nullptr;
+#else
     // [nvn] subgroup32 = 0: never ask (the driver's own width)
     static const bool on = config_get_bool("nvn", "subgroup32", true);
     const gfx::DeviceLimitsExt& l = device().limits_ext();
@@ -922,6 +1064,7 @@ const void* subgroup32_info(VkShaderStageFlagBits stage) {
                 (game & ~pinned) ? "; the other stages run at the driver's width (Mesa RADV: RADV_PERFTEST=cswave32,pswave32,gewave32 makes them 32 wide)" : "");
     });
     return needed && can && (l.required_subgroup_stages & stage) ? &k32 : nullptr;
+#endif
 }
 
 }  // namespace nxrt::nvn::be::gpu

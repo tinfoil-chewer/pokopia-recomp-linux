@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Host audio output for the audio services (S3c). The audio services (audren / audout) produce interleaved 16-bit PCM and
-// hand it to the active AudioSink; the sink is pulled by the host device clock. The default sink discards samples (silence), which
-// is also what runs under tests. src/services/audio_xaudio2.cpp provides the XAudio2 sink (selected with [audio] sink = xaudio2).
+// hand it to the active AudioSink; the sink is pulled by the host device clock. Windows auto uses XAudio2; Android auto uses
+// AAudio and reports failure instead of silently substituting null. Tests can explicitly select the null or paced sink.
 // Options (all under [audio], see docs/CONFIG.md): wav_dump (tee every frame into a WAV file), volume (process-wide master volume)
 // and device (which output endpoint the XAudio2 sink plays on).
 #pragma once
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,13 @@ struct SinkStats {
     uint32_t queued_peak_frames = 0;   // most frames queued at one time (sinks that can measure it)
     uint32_t queued_low_frames = 0;    // fewest frames queued after playback had started (the margin against an underrun)
     uint32_t sample_rate = 0;          // the rate of the last open() (0: never opened); turns frame counts into milliseconds
+    uint32_t channels = 0;             // negotiated device channels (AAudio)
+    uint32_t device_xruns = 0;         // OS-reported xruns, separate from software queue starvation
+    uint64_t device_frames_read = 0;   // frames consumed by the device, including silence
+    int64_t timestamp_frame = -1;      // last device CLOCK_MONOTONIC timestamp; -1 when unavailable
+    int64_t timestamp_ns = 0;
+    uint64_t latency_ns = 0;           // queued software + device frames at the negotiated rate
+    uint32_t disconnects = 0;
 };
 
 class AudioSink {
@@ -40,6 +48,13 @@ public:
     // paces itself by the queue level (it keeps about 40 ms queued) instead of by the host clock, so a device that runs a little fast
     // or slow never overflows or starves the queue. The null sink has no clock.
     virtual bool has_device_clock() const { return false; }
+    virtual bool available() const { return true; }
+    // Changes when a device is recreated after disconnect; old queue positions
+    // must not be interpreted on the replacement device's clock.
+    virtual uint64_t generation() const { return 0; }
+    // Called outside the real-time callback. AAudio and the simulated sinks freeze
+    // consumption; legacy desktop sinks retain their existing behavior.
+    virtual void set_active(bool) {}
     virtual const char* name() const = 0;
     // The counters above. The base class has no write path of its own, so by default it reports zeros.
     virtual SinkStats stats() { return {}; }
@@ -48,28 +63,54 @@ public:
 // The null sink: accepts everything, plays nothing, reports an empty queue. Counts frames for tests.
 class NullSink : public AudioSink {
 public:
-    bool open(uint32_t sr, uint32_t ch) override { rate = sr; channels = ch; return true; }
+    bool open(uint32_t sr, uint32_t ch) override { std::lock_guard lock(mu_); rate = sr; channels = ch; return true; }
     void close() override;   // logs the stats line (src/services/audio_sink.cpp)
-    uint32_t write(const int16_t*, uint32_t frames) override { total_frames += frames; return frames; }
+    uint32_t write(const int16_t*, uint32_t frames) override {
+        std::lock_guard lock(mu_);
+        written_ += frames;
+        if (!active_) { dropped_ += frames; return 0; }
+        total_frames += frames;
+        return frames;
+    }
+    void set_active(bool active) override { std::lock_guard lock(mu_); active_ = active; }
     uint32_t queued_frames() override { return 0; }
     const char* name() const override { return "null"; }
     SinkStats stats() override {
+        std::lock_guard lock(mu_);
         SinkStats s;
-        s.frames_written = total_frames;
+        s.frames_written = written_;
         s.frames_accepted = total_frames;
+        s.frames_dropped = dropped_;
         s.sample_rate = rate;
+        s.channels = channels;
         return s;
     }
     uint32_t rate = 0, channels = 0;
     uint64_t total_frames = 0;
+private:
+    std::mutex mu_;
+    bool active_ = true;
+    uint64_t written_ = 0, dropped_ = 0;
 };
 
 void set_sink(std::shared_ptr<AudioSink> s);          // replaces the active sink (closing the old one)
-// Never null. [audio] sink: auto (default: XAudio2 when it can open the default output device, else the null sink), xaudio2 (the same,
+// Never null. Android: auto/aaudio (open errors propagate), paced or explicit null.
+// Windows [audio] sink: auto (XAudio2 when it can open the default output device, else the null sink), xaudio2 (the same,
 // but a failure is a warning), paced (a simulated device), null (discard). With [audio] wav_dump set, the chosen sink is wrapped in
 // a WAV tee (make_wav_tee).
 std::shared_ptr<AudioSink> sink();
 std::shared_ptr<AudioSink> make_xaudio2_sink();       // src/services/audio_xaudio2.cpp; nullptr when XAudio2 is unavailable
+std::shared_ptr<AudioSink> make_aaudio_sink();        // Android API 26+, exact PCM16 format, no silent fallback
+// Lifecycle seam: call with resumed && focused (surface availability need not gate audio).
+// Stops device consumption and freezes renderer/audout advancement. Defaults to active
+// for desktop compatibility; Android must set its initial lifecycle state before guest entry.
+void set_host_active(bool active);
+bool host_active();
+void shutdown();   // deactivate and close output, after services::audio_reset() has joined workers
+// POSIX services currently share one output queue, not a multi-stream mixer.
+// Reject a second active producer instead of serializing unrelated PCM as if mixed.
+bool claim_output(const void* owner);
+void release_output(const void* owner);
 // A simulated device: consumes queued frames at the sample rate (times 1 + skew_ppm / 1e6) on the host clock, counts the times it
 // ran dry and the lowest and highest queue level. No output. [audio] sink = paced ([audio] paced_ppm sets the skew); what the tests and
 // the underrun checks run on when no audio device is present. src/services/audio_paced.cpp.

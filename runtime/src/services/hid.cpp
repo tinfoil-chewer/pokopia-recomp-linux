@@ -66,7 +66,7 @@ constexpr uint64_t kJcmsRingSize = 0x2C8;      // per JcmsHandle index (npad * 2
 constexpr uint64_t kJcmsMinSize = 16 * kJcmsRingSize;
 // NmouseType bits (from the client: GetNmouseHandles asks for exactly 2 then exactly 4, the game asks 4 for its "right" side and 2 for
 // "left", GetMergedNmouseHandle takes the first entry with bit 0).
-constexpr uint32_t kNmTypeMerged = 1u << 0, kNmTypeJoyLeftJcms = 1u << 1, kNmTypeJoyRightJcms = 1u << 2;
+[[maybe_unused]] constexpr uint32_t kNmTypeMerged = 1u << 0, kNmTypeJoyLeftJcms = 1u << 1, kNmTypeJoyRightJcms = 1u << 2;
 constexpr uint64_t kNmHandleMerged = 0x4E4D0001, kNmHandleRight = 0x4E4D0002;   // opaque, only compared
 constexpr uint32_t kNmAttrConnected = 1u << 1;  // the game counts frames with this bit to switch to mouse controls
 
@@ -174,6 +174,15 @@ void set_sampling(DebugPadState& v, uint64_t n) { v.sampling = n; }
 void set_sampling(NmouseInternal& v, uint64_t n) { v.sampling = n; }
 void set_sampling(JcmsState& v, uint64_t n) { v.sampling = n; }
 
+void store_ring_word(uint64_t& word, uint64_t value, bool release) {
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+    std::atomic_ref<uint64_t>(word).store(value, release ? std::memory_order_release : std::memory_order_relaxed);
+#else
+    // NDK r28 libc++ has no atomic_ref. The shared-memory ABI cannot contain std::atomic.
+    __atomic_store_n(&word, value, release ? __ATOMIC_RELEASE : __ATOMIC_RELAXED);
+#endif
+}
+
 // Appends one entry: the state's sampling number = the previous one + 1 (the first entry is 1), the header index moves to it, and
 // count grows up to kRingMaxCount (Ryujinx RingLifo.Write). The entry's own number (AtomicStorage) is a sequence lock: odd while the
 // state is being written, then twice the state's number. The SDK 20 reader (nn::hid::detail::GetNpadStates, sdk+0x5087a0) retries
@@ -184,12 +193,12 @@ void ring_push(Ring<T>* r, T value) {
     const uint64_t n = r->entries[r->index].sampling / 2 + 1;
     set_sampling(value, n);
     const uint64_t next = (r->index + 1) % kRingEntries;
-    std::atomic_ref<uint64_t> seq(r->entries[next].sampling);
-    seq.store(2 * n - 1, std::memory_order_relaxed);
+    auto& seq = r->entries[next].sampling;
+    store_ring_word(seq, 2 * n - 1, false);
     std::atomic_thread_fence(std::memory_order_release);
     r->entries[next].state = value;
-    seq.store(2 * n, std::memory_order_release);
-    std::atomic_ref<uint64_t>(r->index).store(next, std::memory_order_release);
+    store_ring_word(seq, 2 * n, true);
+    store_ring_word(r->index, next, true);
     if (r->count < kRingMaxCount) r->count++;
 }
 
@@ -374,6 +383,8 @@ void sample_npad(HidState& s, uint8_t* host, uint32_t idx, const InputSnapshot& 
         real.rx = in.right.x;
         real.ry = in.right.y;
         real.attributes = attributes_of_tag(tag);
+    }
+    if (on && in.six_axis_connected) {
         six.delta_time = kSampleNs;
         six.attributes = 1;   // connected
         for (int k = 0; k < 3; ++k) {
@@ -617,7 +628,8 @@ int slot_of_handle(uint32_t h) {
 
 // Forwards a stored value to the vibration sink: the handle's npad slot and its position (0 left or the only device, 1 right). Handles
 // whose npad is invalid or whose position is past 1 are not forwarded. Called without st().mu held.
-void forward_vibration(uint32_t h, const VibValue& v) {
+void forward_vibration(uint32_t h, const VibValue& v, const std::atomic<bool>& fullkey_only) {
+    if (fullkey_only.load(std::memory_order_relaxed)) return;  // Retain values, never drive a FullKey-only session's sink.
     const int slot = slot_of_handle(h);
     const uint32_t hand = decode_handle(h).position;
     if (slot < 0 || hand > 1) return;
@@ -673,13 +685,25 @@ public:
     }
 };
 
+bool fullkey_only_input() {
+    const auto source = nxrt::hid::input_source();
+    return source && source->service_policy() == nxrt::hid::HidServicePolicy::FullKeyOnly;
+}
+
+uint32_t unsupported_fullkey_command(const char* service, uint32_t command) {
+    NXLOG_W("hid", "%s cmd %u unsupported by FullKey-only input -> 0x%x", service, command, kernel::kNotImplemented);
+    return kernel::kNotImplemented;
+}
+
 std::shared_ptr<ipc::Service> make_vibration_list() {
     return make_iface("nn::hid::IActiveVibrationDeviceList", [](ipc::Service& svc) {
-        ignore_cmd(svc, 0, "ActivateVibrationDevice");   // the devices are activated and never vibrate (ScarletNX hid.swipc)
+        svc.add_cmd(0, "ActivateVibrationDevice", [](ipc::Request&, ipc::Response&) -> uint32_t {
+            return 0;   // upstream compatibility: accepted without device activation
+        });
     });
 }
 
-void setup_hid(ipc::Service& svc) {
+void setup_hid(ipc::Service& svc, const std::atomic<bool>& fullkey_only) {
     // ---- resource and the device activations
     svc.add_cmd(0, "CreateAppletResource", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
         {
@@ -899,7 +923,7 @@ void setup_hid(ipc::Service& svc) {
         rsp.push<uint32_t>(pos);
         return 0;
     });
-    svc.add_cmd(201, "SendVibrationValue", [](ipc::Request& req, ipc::Response&) -> uint32_t {
+    svc.add_cmd(201, "SendVibrationValue", [&fullkey_only](ipc::Request& req, ipc::Response&) -> uint32_t {
         // Handle (u32), then the VibrationValue (4 floats) right after it. The aruid that follows is not needed here.
         const uint32_t h = req.arg<uint32_t>(0);
         VibValue v;
@@ -911,7 +935,7 @@ void setup_hid(ipc::Service& svc) {
             std::lock_guard<std::mutex> lk(st().mu);
             st().vibration[h] = v;
         }
-        forward_vibration(h, v);
+        forward_vibration(h, v, fullkey_only);
         return 0;
     });
     svc.add_cmd(202, "GetActualVibrationValue", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
@@ -939,7 +963,7 @@ void setup_hid(ipc::Service& svc) {
         rsp.push<uint8_t>(st().vibration_permitted ? 1 : 0);
         return 0;
     });
-    svc.add_cmd(206, "SendVibrationValues", [](ipc::Request& req, ipc::Response&) -> uint32_t {
+    svc.add_cmd(206, "SendVibrationValues", [&fullkey_only](ipc::Request& req, ipc::Response&) -> uint32_t {
         // Two buffers: an array of handles (u32) and an array of VibrationValue (16 bytes each), same entry count.
         const ipc::Buffer hb = req.in_buf(0), vb = req.in_buf(1);
         const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(std::min<uint64_t>(hb.size / 4, vb.size / 16), 16));
@@ -960,7 +984,7 @@ void setup_hid(ipc::Service& svc) {
             std::lock_guard<std::mutex> lk(st().mu);
             for (uint32_t i = 0; i < n; ++i) st().vibration[handles[i]] = values[i];
         }
-        for (uint32_t i = 0; i < n; ++i) forward_vibration(handles[i], values[i]);
+        for (uint32_t i = 0; i < n; ++i) forward_vibration(handles[i], values[i], fullkey_only);
         return 0;
     });
     ignore_cmd(svc, 207, "SendVibrationGcErmCommand");
@@ -974,7 +998,7 @@ void setup_hid(ipc::Service& svc) {
         return 0;
     });
     ignore_cmd(svc, 212, "SendVibrationValueInBool");
-    svc.add_cmd(214, "SendVibrationValues2", [](ipc::Request& req, ipc::Response&) -> uint32_t {
+    svc.add_cmd(214, "SendVibrationValues2", [&fullkey_only](ipc::Request& req, ipc::Response&) -> uint32_t {
         // Switch 2: nn::hid::detail::SendVibrationValues (sdk 0x750064d360) sends this instead of 206 unless the Switch 1 compatible
         // mode is set, with the same two buffers (handles, VibrationValues) and an extra u16 (2). Forwarded like 206.
         const ipc::Buffer hb = req.in_buf(0), vb = req.in_buf(1);
@@ -990,10 +1014,11 @@ void setup_hid(ipc::Service& svc) {
             for (uint32_t i = 0; i < n; ++i) st().vibration[handles[i]] = values[i];
             if (!st().vib214_logged && n) {
                 st().vib214_logged = true;
-                NXLOG_I("hid", "SendVibrationValues2 (214): %u values, first handle %x, routed to the pad rumble", n, handles[0]);
+                NXLOG_I("hid", "SendVibrationValues2 (214): %u values, first handle %x, %s", n, handles[0],
+                        fullkey_only.load(std::memory_order_relaxed) ? "retained without physical output" : "routed to the pad rumble");
             }
         }
-        for (uint32_t i = 0; i < n; ++i) forward_vibration(handles[i], values[i]);
+        for (uint32_t i = 0; i < n; ++i) forward_vibration(handles[i], values[i], fullkey_only);
         return 0;
     });
 
@@ -1139,6 +1164,58 @@ void setup_hid(ipc::Service& svc) {
     ignore_cmd(svc, 3143, "Cmd3143");
 }
 
+class HidServer final : public ipc::Service {
+public:
+    HidServer() : ipc::Service("nn::hid::IHidServer"), fullkey_only_(fullkey_only_input()) {
+        setup_hid(*this, fullkey_only_);
+    }
+
+    uint32_t handle(ipc::Request& req, ipc::Response& rsp) override {
+        // A live Android session cannot regain legacy fake hardware by temporarily
+        // clearing/replacing its source during an Activity or runtime restart.
+        if (fullkey_only_input()) fullkey_only_.store(true, std::memory_order_relaxed);
+        if (fullkey_only_.load(std::memory_order_relaxed)) {
+            switch (req.cmd) {
+                case 0:    // CreateAppletResource
+                case 100:  // SetSupportedNpadStyleSet (a guest filter, not a hardware claim)
+                case 101:  // GetSupportedNpadStyleSet
+                case 102:  // SetSupportedNpadIdType
+                case 103:  // ActivateNpad
+                case 104:  // DeactivateNpad
+                case 106:  // AcquireNpadStyleSetUpdateEventHandle
+                case 108:  // GetPlayerLedPattern (virtual player-assignment metadata)
+                case 109:  // ActivateNpadWithRevision
+                case 128:  // SetNpadHandheldActivationMode (retained policy, not a connected device)
+                case 129:  // GetNpadHandheldActivationMode
+                case 200:  // GetVibrationDeviceInfo (logical handle metadata, not hardware telemetry)
+                case 201:  // SendVibrationValue (retained only)
+                case 202:  // GetActualVibrationValue
+                case 203:  // CreateActiveVibrationDeviceList
+                case 204:  // PermitVibration
+                case 205:  // IsVibrationPermitted
+                case 206:  // SendVibrationValues (retained only)
+                case 211:  // IsVibrationDeviceMounted (current sampled npad connectivity)
+                case 214:  // SendVibrationValues2 (retained only)
+                case 3111: // FinalizeJcms (release retained transfer address)
+                case 3112: // StartJcms (upstream retained request counter, no producer)
+                case 3131: // FinalizeNmouse
+                case 3132: // SetNmousePointerRanges
+                case 3133: // GetNmousePointerRanges
+                case 3136: // SetNmouseButtonConfigJoyLeftJcms (stored only)
+                case 3137: // SetNmouseButtonConfigJoyRightJcms (stored only)
+                case 3138: // SetMergedNmouseSourceTypes (stored only)
+                    break;
+                default:
+                    return unsupported_fullkey_command("IHidServer", req.cmd);
+            }
+        }
+        return ipc::Service::handle(req, rsp);
+    }
+
+private:
+    std::atomic<bool> fullkey_only_;
+};
+
 void hid_stop_sampler(HidState& s) {
     s.stop.store(true);
     if (s.sampler.joinable()) s.sampler.join();
@@ -1148,7 +1225,7 @@ void hid_stop_sampler(HidState& s) {
 }  // namespace
 
 void register_hid() {
-    add("hid", [] { return make_iface("nn::hid::IHidServer", setup_hid); });
+    add("hid", [] { return std::make_shared<HidServer>(); });
 }
 
 void hid_reset() {

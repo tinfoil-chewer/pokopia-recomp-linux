@@ -35,7 +35,9 @@ class BehaviourInfo {
     static constexpr int32_t ProcessRevision = BaseRevisionMagic + LastRevision;
 
     // Get the revision number from the revision magic.
-    static constexpr int32_t GetRevisionNumber(int32_t revision) { return (revision - BaseRevisionMagic) >> 24; }
+    static constexpr int32_t GetRevisionNumber(int32_t revision) {
+        return static_cast<int32_t>(static_cast<uint32_t>(revision) >> 24) - '0';
+    }
 
     // Current active revision (C# `{ get; private set; }`, so it is a plain member set through SetUserRevision).
     int32_t UserRevision = 0;
@@ -58,7 +60,13 @@ class BehaviourInfo {
     void UpdateFlags(uint64_t flags) { _flags = flags; }
 
     // Check if a given revision is valid/supported.
-    static bool CheckValidRevision(int32_t revision) { return GetRevisionNumber(revision) <= GetRevisionNumber(ProcessRevision); }
+    static bool CheckValidRevision(int32_t revision) {
+        // The per-update native tag sets bit 21; it is not part of the revision number.
+        const uint32_t tag = static_cast<uint32_t>(revision) & 0x00dfffffu;
+        const int32_t number = GetRevisionNumber(revision);
+        return tag == (static_cast<uint32_t>(BaseRevisionMagic) & 0x00ffffffu) &&
+               number >= 1 && number <= GetRevisionNumber(ProcessRevision);
+    }
 
     // Check if the given revision is greater than or equal the supported revision.
     static bool CheckFeatureSupported(int32_t revision, int32_t supportedRevision) {

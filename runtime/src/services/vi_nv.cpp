@@ -9,14 +9,12 @@
 // Not here, left to the GPU back end: nvhost channel submission (SUBMIT_GPFIFO only answers success), fences beyond success, presentation.
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "nxrt/gauge.h"
@@ -147,42 +145,10 @@ struct ViState {
     std::mutex mu;
     Layer layers[kLayerSlots];
     uint64_t next_stray = kStrayLayerBase;
-    ServiceEvent vsync;
-    bool vsync_on = false;
-    bool vsync_stop = false;
-    std::condition_variable cv;
-    std::thread th;
 };
 ViState& vi() {
     static ViState s;
     return s;
-}
-
-// The display's vsync: a host thread signals the event at 60 Hz. Started by the first GetDisplayVsyncEvent, stopped by vi_nv_reset().
-void vsync_main() {
-    ViState& s = vi();
-    std::unique_lock<std::mutex> lk(s.mu);
-    while (!s.vsync_stop) {
-        s.cv.wait_for(lk, std::chrono::microseconds(16667), [&] { return s.vsync_stop; });
-        if (s.vsync_stop) break;
-        s.vsync.signal();
-    }
-}
-
-void vsync_stop_and_join() {
-    ViState& s = vi();
-    std::thread t;
-    {
-        std::lock_guard<std::mutex> g(s.mu);
-        if (!s.vsync_on) return;
-        s.vsync_stop = true;
-        s.cv.notify_all();
-        t = std::move(s.th);
-    }
-    if (t.joinable()) t.join();
-    std::lock_guard<std::mutex> g(s.mu);
-    s.vsync_on = false;
-    s.vsync_stop = false;
 }
 
 // Caller holds vi().mu. Layer lookups: a binder id is the slot + 1; nullptr when no layer is open there.
@@ -385,21 +351,8 @@ uint32_t binder_call(int32_t binder, uint32_t code, const ipc::Buffer& parcel, c
     return 0;
 }
 
-// vsync: the first request starts the 60 Hz thread; each request is a new handle onto the one event.
-uint32_t vsync_new_handle() {
-    ViState& s = vi();
-    std::lock_guard<std::mutex> g(s.mu);
-    if (!s.vsync_on) {
-        s.vsync_on = true;
-        s.vsync_stop = false;
-        s.th = std::thread(vsync_main);
-        NXLOG_I(kTagVi, "display vsync: 60 Hz event started");
-    }
-    return s.vsync.new_handle();
-}
-
 uint32_t vsync_handle(ipc::Response& rsp) {
-    const uint32_t h = vsync_new_handle();
+    const uint32_t h = viapi::display_vsync_handle();
     if (!h) return kViOperationFailed;
     rsp.out_copy.push_back(h);
     return 0;
@@ -1290,7 +1243,7 @@ void register_vi_nv() {
 }
 
 void vi_nv_reset() {
-    vsync_stop_and_join();
+    viapi::reset_display_vsync();
     {
         ViState& s = vi();
         std::lock_guard<std::mutex> g(s.mu);
@@ -1301,7 +1254,6 @@ void vi_nv_reset() {
             l.event = ServiceEvent();
         }
         s.next_stray = kStrayLayerBase;
-        s.vsync = ServiceEvent();
     }
     {
         NvState& n = nv();
@@ -1317,9 +1269,5 @@ void vi_nv_reset() {
         n.submit_logged = false;
     }
 }
-
-namespace viapi {
-uint32_t display_vsync_handle() { return vsync_new_handle(); }
-}  // namespace viapi
 
 }  // namespace nxrt::services

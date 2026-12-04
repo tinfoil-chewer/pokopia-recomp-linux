@@ -25,6 +25,16 @@ shader_order.txt
 results.tsv
 *.preload.pack*
 save/
+# Source-only exception; synthetic backing files and subdirectories stay ignored.
+!/android/save/
+/android/save/*
+!/android/save/CMakeLists.txt
+!/android/save/*.cpp
+!/android/save/*.h
+!/android/save/*.java
+!/android/save/*.xml
+!/android/save/*.py
+!/android/save/*.md
 smoke_save/
 pkp_freeze.txt
 *.dll

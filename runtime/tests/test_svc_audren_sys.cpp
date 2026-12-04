@@ -429,6 +429,15 @@ NXTEST(session_plays_pcm16_voice_to_device_sink) {
     // The system event is signalled once per generated frame.
     CHECK(events[0].signals.load() >= 10);
 
+    nxrt::audio::set_host_active(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15)); // let an already-dispatched DSP pass finish
+    const int pausedSignals = events[0].signals.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    CHECK_EQ(events[0].signals.load(), pausedSignals);
+    nxrt::audio::set_host_active(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    CHECK(events[0].signals.load() > pausedSignals);
+
     // Stop sending new frames.
     renderer->Stop();
     CHECK(!renderer->IsActive());
@@ -464,8 +473,10 @@ NXTEST(session_plays_pcm16_voice_to_device_sink) {
     CHECK_EQ(played % 240, 0ull);
 
     // Close the renderer. Its destruction disposes it, unregisters it, and stops the worker and the processor: the join must not hang.
+    nxrt::audio::set_host_active(false);
     bool closed = RunWithWatchdog([&renderer] { renderer.reset(); }, std::chrono::seconds(5));
     CHECK_MSG(closed, "closing the renderer did not finish within 5 s (worker thread join hang)");
+    nxrt::audio::set_host_active(true);
 
     // Restore the default sink for later tests in the same process.
     nxrt::audio::set_sink(std::make_shared<nxrt::audio::NullSink>());

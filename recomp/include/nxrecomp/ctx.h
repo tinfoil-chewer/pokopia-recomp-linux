@@ -79,6 +79,9 @@ void guest_trap(const char *what, uint64_t addr);
 /* An instruction the lifter could not translate (a gap in coverage, listed by `cover`). */
 void guest_unimpl(uint64_t pc, uint32_t insn, const char *what);
 void guest_svc(Ctx *c, uint32_t number);
+/* Optional experimental lifecycle provider. Only --guest-checkpoints output references this function.
+ * Called strictly between complete guest instructions; the provider must preserve all guest context and FP state. */
+void nx_guest_checkpoint(Ctx *c);
 /* System registers the lifter does not model inline (anything but TPIDR_EL0, TPIDRRO_EL0, FPCR, FPSR, NZCV, DCZID, CTR,
  * CNTVCT/CNTFRQ). `sysreg` is bits 20:5 of the MRS/MSR word (o0:op1:CRn:CRm:op2). */
 uint64_t guest_mrs(Ctx *c, uint32_t sysreg);
@@ -136,9 +139,15 @@ typedef struct {
     const int32_t *type_syms; const uint32_t *specs;
 } NxEh;
 
+/* Companion nxmod_<name>_lifecycle version, describing actual generated instrumentation, not runtime settings.
+ * Version 1 polls function/resume entries, basic blocks and bounded straight-line intervals.
+ * Older archives have no lifecycle symbol: consumers must treat a missing symbol as version 0. */
+#define NXRECOMP_LIFECYCLE_VERSION 1u
+
 /* Everything the lifter writes about one module, in `nxmod_<name>` (module_<name>.cpp). The same file defines
  * `const uint32_t nxmod_<name>_abi = NXRECOMP_ABI_VERSION;` (ABI 3): the version of the ctx.h the module was lifted and built
- * with, so a stale prebuilt library is refused by the runtime's registration (compare it with the runtime's own version). */
+ * with, so a stale prebuilt library is refused by the runtime's registration (compare it with the runtime's own version).
+ * It also defines `const uint32_t nxmod_<name>_lifecycle` without changing the NxModule or Ctx layout. */
 typedef struct NxModule {
     const char *name;
     uint32_t index;              /* position in the program's module list (see NX_IMPORT_ID); unique per program */

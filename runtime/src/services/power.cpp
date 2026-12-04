@@ -6,7 +6,7 @@
 // Command ids, enums and layouts follow https://switchbrew.org/wiki/APM_services and https://switchbrew.org/wiki/PTM_services (the psm
 // part); the apm module number 148 and psm module number 136 are from https://switchbrew.org/wiki/Error_codes.
 //
-// What is real and what is a stand-in:
+// Windows backend state and stand-ins (unchanged); POSIX below registers only requested APM metadata, not PSM:
 //   * the performance mode, the per-mode configuration, the CPU overclock flag and the CPU boost mode are process state: set through
 //     one interface, read back through another (apm:sys RequestPerformanceMode -> apm GetPerformanceMode and so on).
 //   * the throttling state is always zero (nothing throttles in the emulated console).
@@ -18,6 +18,7 @@
 #include "nxrt/services_api.h"
 #include "services_internal.h"
 
+#ifdef _WIN32
 namespace nxrt::services {
 
 namespace {
@@ -253,3 +254,83 @@ void power_reset() {
 }
 
 }  // namespace nxrt::services
+#else
+namespace nxrt::services {
+namespace {
+uint32_t invalid(const char* command) {
+    NXLOG_W("apm", "%s: invalid or truncated argument", command);
+    return res(148, 1);
+}
+ipc::Handler unavailable(const char* command) {
+    return [command](ipc::Request&, ipc::Response&) -> uint32_t {
+        NXLOG_W("apm", "%s: not implemented by the POSIX performance backend", command);
+        return kernel::kNotImplemented;
+    };
+}
+std::shared_ptr<ipc::Service> session() {
+    return make_iface("apm:ISession", [](ipc::Service& s) {
+        s.add_cmd(0, "SetPerformanceConfiguration", [](ipc::Request& req, ipc::Response&) {
+            if (req.in_size < 8) return invalid("SetPerformanceConfiguration");
+            return amctl::set_performance_configuration(req.arg<uint32_t>(0), req.arg<uint32_t>(4));
+        });
+        s.add_cmd(1, "GetPerformanceConfiguration", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            if (req.in_size < 4 || req.arg<uint32_t>(0) > 1) return invalid("GetPerformanceConfiguration");
+            rsp.push<uint32_t>(amctl::performance_snapshot().configuration[req.arg<uint32_t>(0)]);
+            return 0;
+        });
+        s.add_cmd(2, "SetCpuOverclockEnabled", [](ipc::Request& req, ipc::Response&) -> uint32_t {
+            if (req.in_size < 1 || req.arg<uint8_t>(0) > 1) return invalid("SetCpuOverclockEnabled");
+            amctl::set_cpu_overclock_enabled(req.arg<uint8_t>(0) != 0);
+            return 0;
+        });
+    });
+}
+std::shared_ptr<ipc::Service> manager(const char* name, bool full) {
+    return make_iface(name, [full](ipc::Service& s) {
+        s.add_cmd(0, "OpenSession", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+            rsp.push_object(session());
+            return 0;
+        });
+        if (!full) return;
+        s.add_cmd(1, "GetPerformanceMode", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+            rsp.push<uint32_t>(amctl::performance_snapshot().mode);
+            return 0;
+        });
+        s.add_cmd(6, "IsCpuOverclockEnabled", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+            rsp.push<uint8_t>(amctl::performance_snapshot().cpu_overclock_enabled ? 1 : 0);
+            return 0;
+        });
+    });
+}
+std::shared_ptr<ipc::Service> system_manager() {
+    return make_iface("apm:sys", [](ipc::Service& s) {
+        s.add_cmd(0, "RequestPerformanceMode", [](ipc::Request& req, ipc::Response&) {
+            if (req.in_size < 4) return invalid("RequestPerformanceMode");
+            return amctl::set_performance_mode(req.arg<uint32_t>(0));
+        });
+        s.add_cmd(1, "GetPerformanceEvent", unavailable("GetPerformanceEvent: event/session ABI not established"));
+        s.add_cmd(2, "GetThrottlingState", unavailable("GetThrottlingState: no host telemetry"));
+        s.add_cmd(3, "GetLastThrottlingState", unavailable("GetLastThrottlingState: no host telemetry"));
+        s.add_cmd(4, "ClearLastThrottlingState", unavailable("ClearLastThrottlingState: no host telemetry"));
+        s.add_cmd(5, "LoadAndApplySettings", unavailable("LoadAndApplySettings: no settings provider"));
+        s.add_cmd(6, "SetCpuBoostMode", [](ipc::Request& req, ipc::Response&) {
+            if (req.in_size < 4 || req.arg<uint32_t>(0) > 2) return invalid("SetCpuBoostMode");
+            return amctl::set_cpu_boost_mode(req.arg<uint32_t>(0));
+        });
+        s.add_cmd(7, "GetCurrentPerformanceConfiguration", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+            const auto state = amctl::performance_snapshot();
+            rsp.push<uint32_t>(state.configuration[state.mode]);
+            return 0;
+        });
+    });
+}
+}
+void register_power_service() {
+    add("apm", [] { return manager("apm", true); });
+    add("apm:am", [] { return manager("apm:am", true); });
+    add("apm:p", [] { return manager("apm:p", false); });
+    add("apm:sys", system_manager);
+    NXLOG_I("apm", "POSIX performance profiles retain requested metadata; host clocks are unchanged");
+}
+} // namespace nxrt::services
+#endif

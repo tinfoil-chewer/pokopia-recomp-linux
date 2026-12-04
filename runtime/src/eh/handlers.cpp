@@ -16,7 +16,7 @@ void register_unwind_hle() {
         {"_Unwind_ForcedUnwind", unwind_forced_unwind, false},
     };
     for (const Item& it : items) {
-        hle_register(it.name, it.fn);
+        hle_register(it.name, it.fn, true);
         if (it.override_symbol) module_override_symbol(it.name);   // the guest's own libunwind must never run: the runtime is the unwinder
     }
 }
